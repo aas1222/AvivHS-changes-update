@@ -33,6 +33,7 @@ interface UpdatesFeedProps {
   onClearAlerts: () => void;
   onCheckNow: () => void;
   onGoToClasses: () => void;
+  onInjectTestAlert: () => void;
 }
 
 function ChangeIcon({ kind }: { kind: ChangeKind }) {
@@ -60,6 +61,7 @@ export const UpdatesFeed: React.FC<UpdatesFeedProps> = ({
   onClearAlerts,
   onCheckNow,
   onGoToClasses,
+  onInjectTestAlert,
 }) => {
   const [scope, setScope] = useState<'mine' | 'all' | 'history'>('mine');
   const [kindFilter, setKindFilter] = useState<'all' | 'cancel' | 'changed'>('all');
@@ -194,7 +196,15 @@ export const UpdatesFeed: React.FC<UpdatesFeedProps> = ({
                 Saved offline on your device · {unreadCount} unread
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onInjectTestAlert}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 whitespace-nowrap"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                <span>Inject Test Alert</span>
+              </button>
               {unreadCount > 0 && (
                 <button
                   type="button"
@@ -227,6 +237,14 @@ export const UpdatesFeed: React.FC<UpdatesFeedProps> = ({
               <p className="mt-1 text-xs text-slate-500 max-w-sm mx-auto">
                 When your automation detects a newly canceled or changed lesson, it will appear here and notify your device.
               </p>
+              <button
+                type="button"
+                onClick={onInjectTestAlert}
+                className="mt-4 inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                <span>Inject Test Alert</span>
+              </button>
             </div>
           ) : (
             <ul className="divide-y divide-slate-100">

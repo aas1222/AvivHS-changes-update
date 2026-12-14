@@ -25,7 +25,7 @@ interface AutomationPanelProps {
   secondsUntilNextCheck: number | null;
   onUpdateConfig: (partial: Partial<AutomationConfig>) => void;
   onCheckNow: () => void;
-  onSendTestNotification: () => void;
+  onInjectTestAlert: () => void;
 }
 
 const WEEK_DAYS = [
@@ -50,7 +50,7 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
   secondsUntilNextCheck,
   onUpdateConfig,
   onCheckNow,
-  onSendTestNotification,
+  onInjectTestAlert,
 }) => {
   const [newTimeInput, setNewTimeInput] = useState('16:00');
   const [customMinutes, setCustomMinutes] = useState(String(config.intervalMinutes));
@@ -448,7 +448,14 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
                 </div>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onInjectTestAlert}
+                className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              >
+                Inject Test Alert
+              </button>
               {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
                 <button
                   type="button"
@@ -459,28 +466,19 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
                 </button>
               )}
               {notifPermission === 'granted' && (
-                <>
-                  <button
-                    type="button"
-                    onClick={onSendTestNotification}
-                    className="min-h-[40px] rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                  >
-                    Test Alert
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateConfig({ notifyBrowser: !config.notifyBrowser })
-                    }
-                    className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      config.notifyBrowser
-                        ? 'bg-slate-900 text-white'
-                        : 'border border-slate-200 bg-white text-slate-600'
-                    }`}
-                  >
-                    {config.notifyBrowser ? 'On' : 'Off'}
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateConfig({ notifyBrowser: !config.notifyBrowser })
+                  }
+                  className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    config.notifyBrowser
+                      ? 'bg-slate-900 text-white'
+                      : 'border border-slate-200 bg-white text-slate-600'
+                  }`}
+                >
+                  {config.notifyBrowser ? 'On' : 'Off'}
+                </button>
               )}
             </div>
           </div>

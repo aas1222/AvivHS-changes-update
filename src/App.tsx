@@ -78,6 +78,9 @@ export default function App() {
     null
   );
   const [nextRunLabel, setNextRunLabel] = useState<string>('08:00 & 22:00');
+  const [liveToast, setLiveToast] = useState<{ title: string; body: string } | null>(
+    null
+  );
 
   const seenFingerprintsRef = useRef<Set<string>>(
     new Set(loadSeenFingerprints())
@@ -125,6 +128,13 @@ export default function App() {
 
   const notifyDevice = useCallback(
     (title: string, body: string) => {
+      setLiveToast({ title, body });
+      setTimeout(() => {
+        setLiveToast((current) =>
+          current?.title === title && current?.body === body ? null : current
+        );
+      }, 5000);
+
       if (configRef.current.notifySound) {
         playAlertChime();
       }
@@ -157,6 +167,56 @@ export default function App() {
     },
     []
   );
+
+  const injectTestAlert = useCallback(() => {
+    const cfg = configRef.current;
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const targetClassId = cfg.selectedClassIds[0] ?? '5';
+    const className =
+      classes.find((c) => c.id === targetClassId)?.name ??
+      schedule?.classesData.find((c) => c.classId === targetClassId)?.className ??
+      'י1';
+
+    const selectedTrack =
+      schedule?.uniqueLessons.find((t) =>
+        cfg.selectedTrackKeys.includes(t.key)
+      ) ??
+      schedule?.uniqueLessons.find((t) => t.classId === targetClassId) ??
+      null;
+
+    const subject = selectedTrack?.subject ?? 'מתמטיקה 5';
+    const teacher = selectedTrack?.teacher ?? 'שטגמן עופר';
+    const isCancel = alerts.length % 2 === 0;
+    const kind = isCancel ? 'cancel' : 'room_change';
+    const detail = isCancel
+      ? `[Test] ביטול ${subject}, ${teacher}`
+      : `[Test] ${teacher} -> חדר: יא4`;
+    const meta = formatChangeKindLabel(kind);
+
+    const testAlert: ChangeAlert = {
+      id: `test-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      fingerprint: `test::${Date.now()}`,
+      detectedAt: nowIso,
+      classId: targetClassId,
+      className,
+      kind,
+      title: `${meta.label} · ${className}`,
+      detail,
+      dateOrDay: 'בדיקה',
+      hourLabel: 'שיעור 2',
+      matchedTrackKeys: selectedTrack ? [selectedTrack.key] : [],
+      read: false,
+    };
+
+    setAlerts((prev) => {
+      const updated = [testAlert, ...prev];
+      saveAlerts(updated);
+      return updated;
+    });
+
+    notifyDevice(testAlert.title, `${testAlert.detail} (${testAlert.hourLabel})`);
+  }, [alerts.length, classes, notifyDevice, schedule]);
 
   const runScheduleCheck = useCallback(
     async (targetWeek = weekOffset, emitNewAlerts = true) => {
@@ -577,6 +637,7 @@ export default function App() {
             }}
             onCheckNow={() => runScheduleCheck(0, true)}
             onGoToClasses={() => setActiveTab('classes')}
+            onInjectTestAlert={injectTestAlert}
           />
         )}
 
@@ -620,15 +681,36 @@ export default function App() {
             secondsUntilNextCheck={secondsUntilNextCheck}
             onUpdateConfig={updateConfig}
             onCheckNow={() => runScheduleCheck(0, true)}
-            onSendTestNotification={() =>
-              notifyDevice(
-                'AvivBell Test Alert',
-                'Lesson cancellation and change alerts are working on this device.'
-              )
-            }
+            onInjectTestAlert={injectTestAlert}
           />
         )}
       </main>
+
+      {/* Live In-App Alert Toast */}
+      {liveToast && (
+        <div
+          role="status"
+          className="fixed top-16 right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-2xl border border-slate-200 bg-slate-900 px-4 py-3.5 text-white shadow-xl"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-blue-300" dir="auto">
+                {liveToast.title}
+              </div>
+              <div className="mt-0.5 text-xs text-slate-100 leading-snug" dir="auto">
+                {liveToast.body}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLiveToast(null)}
+              className="text-xs font-semibold text-slate-400 hover:text-white shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Non-intrusive Offline Mode Banner */}
       {!isOnline && (
