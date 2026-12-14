@@ -35,6 +35,7 @@ import {
   sendServerTestPush,
   subscribeDeviceToPush,
   syncPushSubscription,
+  testServerBackgroundWatcher,
   unsubscribeDeviceFromPush,
 } from './utils/pushClient';
 import {
@@ -90,7 +91,9 @@ export default function App() {
   );
   const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
   const [pushBusy, setPushBusy] = useState<boolean>(false);
+  const [watcherTestBusy, setWatcherTestBusy] = useState<boolean>(false);
   const [pushError, setPushError] = useState<string | null>(null);
+  const [pushStatus, setPushStatus] = useState<string | null>(null);
 
   const seenFingerprintsRef = useRef<Set<string>>(
     new Set(loadSeenFingerprints())
@@ -200,9 +203,30 @@ export default function App() {
   const handleDisablePush = useCallback(async () => {
     setPushBusy(true);
     setPushError(null);
+    setPushStatus(null);
     await unsubscribeDeviceFromPush();
     setPushSubscribed(false);
     setPushBusy(false);
+  }, []);
+
+  const handleTestServerWatcher = useCallback(async () => {
+    setWatcherTestBusy(true);
+    setPushError(null);
+    setPushStatus(null);
+    // Ensure server has latest config first, then trigger real server-side watcher test
+    await syncPushSubscription(configRef.current, Array.from(seenFingerprintsRef.current));
+    const res = await testServerBackgroundWatcher(5);
+    setWatcherTestBusy(false);
+    if (res.ok) {
+      const target = res.className
+        ? `${res.className}${res.matchedSubject ? ` · ${res.matchedSubject}` : ''}`
+        : 'your schedule';
+      setPushStatus(
+        `Server check passed for ${target}. Close AvivBell or lock your screen now — alert arrives in ${res.delaySeconds ?? 5}s.`
+      );
+    } else {
+      setPushError(res.error || 'Background watcher test failed');
+    }
   }, []);
 
   // Keep server push subscription synced whenever classes, tracks, or schedule times change
@@ -746,10 +770,13 @@ export default function App() {
             secondsUntilNextCheck={secondsUntilNextCheck}
             pushSubscribed={pushSubscribed}
             pushBusy={pushBusy}
+            watcherTestBusy={watcherTestBusy}
             pushError={pushError}
+            pushStatus={pushStatus}
             onUpdateConfig={updateConfig}
             onCheckNow={() => runScheduleCheck(0, true)}
             onInjectTestAlert={injectTestAlert}
+            onTestServerWatcher={handleTestServerWatcher}
             onEnablePush={handleEnablePush}
             onDisablePush={handleDisablePush}
           />

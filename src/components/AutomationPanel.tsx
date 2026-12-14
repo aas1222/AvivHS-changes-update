@@ -25,10 +25,13 @@ interface AutomationPanelProps {
   secondsUntilNextCheck: number | null;
   pushSubscribed: boolean;
   pushBusy: boolean;
+  watcherTestBusy: boolean;
   pushError: string | null;
+  pushStatus: string | null;
   onUpdateConfig: (partial: Partial<AutomationConfig>) => void;
   onCheckNow: () => void;
   onInjectTestAlert: () => void;
+  onTestServerWatcher: () => void;
   onEnablePush: () => void;
   onDisablePush: () => void;
 }
@@ -55,10 +58,13 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
   secondsUntilNextCheck,
   pushSubscribed,
   pushBusy,
+  watcherTestBusy,
   pushError,
+  pushStatus,
   onUpdateConfig,
   onCheckNow,
   onInjectTestAlert,
+  onTestServerWatcher,
   onEnablePush,
   onDisablePush,
 }) => {
@@ -450,6 +456,11 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
                     {pushError}
                   </div>
                 )}
+                {pushStatus && (
+                  <div className="mt-1.5 text-xs font-medium text-emerald-700">
+                    {pushStatus}
+                  </div>
+                )}
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -460,6 +471,16 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
               >
                 Inject Test Alert
               </button>
+              {pushSubscribed && (
+                <button
+                  type="button"
+                  onClick={onTestServerWatcher}
+                  disabled={watcherTestBusy || !isOnline}
+                  className="min-h-[40px] rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {watcherTestBusy ? 'Checking...' : 'Test Background (5s)'}
+                </button>
+              )}
               {!pushSubscribed ? (
                 <button
                   type="button"

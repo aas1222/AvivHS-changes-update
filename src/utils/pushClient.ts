@@ -191,3 +191,54 @@ export async function sendServerTestPush(
     };
   }
 }
+
+export async function testServerBackgroundWatcher(
+  delaySeconds = 5
+): Promise<{
+  ok: boolean;
+  delaySeconds?: number;
+  className?: string;
+  matchedSubject?: string;
+  error?: string;
+}> {
+  const sub = await getExistingPushSubscription();
+  if (!sub) {
+    return { ok: false, error: 'Device is not subscribed to push notifications yet.' };
+  }
+
+  try {
+    const res = await fetch('/api/push/test-watcher', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: sub.endpoint,
+        delaySeconds,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      delaySeconds?: number;
+      className?: string;
+      matchedSubject?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error || 'Server background watcher check failed',
+      };
+    }
+    return {
+      ok: true,
+      delaySeconds: data.delaySeconds ?? delaySeconds,
+      className: data.className,
+      matchedSubject: data.matchedSubject,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error testing server watcher',
+    };
+  }
+}
+

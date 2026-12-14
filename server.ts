@@ -21,6 +21,7 @@ import {
   removeSubscriber,
   runServerPushTick,
   sendPushNotification,
+  testSubscriberWatcher,
   upsertSubscriber,
   validateSubscriptionPayload,
 } from './server-push.ts';
@@ -522,6 +523,39 @@ async function startServer() {
       return;
     }
     res.json({ ok: true });
+  });
+
+  app.post('/api/push/test-watcher', async (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const endpoint =
+      body && typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+    if (!endpoint) {
+      res.status(400).json({ error: 'Missing subscription endpoint' });
+      return;
+    }
+
+    const rawDelay =
+      body && typeof body.delaySeconds === 'number' ? body.delaySeconds : 5;
+    const delayMs = Math.max(0, Math.min(10, rawDelay)) * 1000;
+
+    const result = await testSubscriberWatcher(
+      endpoint,
+      (classIds) => buildSchedulePayload(classIds, 0),
+      delayMs
+    );
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      delaySeconds: result.delaySeconds,
+      className: result.className,
+      matchedSubject: result.matchedSubject,
+      scheduledTimes: result.scheduledTimes,
+    });
   });
 
   const httpServer = http.createServer(app);

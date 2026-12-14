@@ -111,10 +111,31 @@ function persistStore(): void {
   }
 }
 
+function resolveVapidSubject(rawSubject?: string): string {
+  const defaultSubject = 'mailto:alerts@avivbell.local';
+  const cleaned = (rawSubject ?? '').trim().replace(/^["']|["']$/g, '').trim();
+  if (!cleaned) return defaultSubject;
+
+  const candidate =
+    !cleaned.includes('://') && !cleaned.startsWith('mailto:') && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)
+      ? `mailto:${cleaned}`
+      : cleaned;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'mailto:' || parsed.protocol === 'https:') {
+      return candidate;
+    }
+  } catch {
+    // Fall back to default if malformed
+  }
+  console.warn(`Invalid VAPID_SUBJECT "${cleaned}", falling back to ${defaultSubject}`);
+  return defaultSubject;
+}
+
 function ensureVapidConfigured(): void {
   if (vapidConfigured || !store) return;
-  const subject =
-    process.env.VAPID_SUBJECT?.trim() || 'mailto:alerts@avivbell.local';
+  const subject = resolveVapidSubject(process.env.VAPID_SUBJECT);
   webPush.setVapidDetails(subject, store.vapidPublicKey, store.vapidPrivateKey);
   vapidConfigured = true;
 }
@@ -459,3 +480,110 @@ export async function runServerPushTick(
     persistStore();
   }
 }
+
+export async function testSubscriberWatcher(
+  endpoint: string,
+  fetchScheduleForClasses: (classIds: string[]) => Promise<ScheduleResponse>,
+  delayMs = 5000
+): Promise<{
+  ok: boolean;
+  status: number;
+  delaySeconds?: number;
+  className?: string;
+  matchedSubject?: string;
+  scheduledTimes?: string[];
+  error?: string;
+}> {
+  const s = loadOrInitStore();
+  const sub = s.subscribers.find((item) => item.endpoint === endpoint);
+  if (!sub) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Device is not registered on the server yet. Tap Enable Push again.',
+    };
+  }
+
+  if (!sub.config.enabled) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Automation is paused. Tap Start Automation so the background server watches your schedule.',
+    };
+  }
+
+  if (sub.config.selectedClassIds.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Select at least one class before testing the background watcher.',
+    };
+  }
+
+  let schedule: ScheduleResponse;
+  try {
+    schedule = await fetchScheduleForClasses(sub.config.selectedClassIds);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to fetch Shahaf schedule';
+    return { ok: false, status: 502, error: message };
+  }
+
+  const targetClass = schedule.classesData[0];
+  const classId = targetClass?.classId ?? sub.config.selectedClassIds[0];
+  const className = targetClass?.className ?? `כיתה ${classId}`;
+
+  const matchedTrack =
+    schedule.uniqueLessons.find((t) => sub.config.selectedTrackKeys.includes(t.key)) ??
+    schedule.uniqueLessons.find((t) => t.classId === classId);
+
+  if (!sub.config.watchAllInSelectedClasses && !matchedTrack) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'No watched lessons selected. Pick at least one lesson or enable Watch All.',
+    };
+  }
+
+  const subject = matchedTrack?.subject ?? 'שיעור לדוגמה';
+  const teacher = matchedTrack?.teacher ?? '';
+  const syntheticChange: StructuredChangeItem = {
+    id: `watcher-test-${Date.now()}`,
+    classId,
+    className,
+    date: 'בדיקת שרת',
+    hour: 'שיעור 2',
+    text: `[Server Test] ביטול ${subject}${teacher ? `, ${teacher}` : ''}`,
+    kind: 'cancel',
+  };
+
+  const didMatch = doesChangeAffectUser(syntheticChange, schedule.uniqueLessons, sub.config);
+  if (!didMatch) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Server watcher could not match your selected lessons. Check your selected tracks in My Classes.',
+    };
+  }
+
+  const safeDelayMs = Math.max(0, Math.min(10000, Math.round(delayMs)));
+  const meta = formatChangeKindLabel(syntheticChange.kind);
+  const title = `${meta.label} · ${className}`;
+  const body = `${syntheticChange.text} (${syntheticChange.hour})`;
+
+  setTimeout(() => {
+    void sendPushNotification(
+      { endpoint: sub.endpoint, keys: sub.keys },
+      { title, body, url: '/' }
+    );
+  }, safeDelayMs);
+
+  return {
+    ok: true,
+    status: 200,
+    delaySeconds: Math.round(safeDelayMs / 1000),
+    className,
+    matchedSubject: subject,
+    scheduledTimes: sub.config.scheduledTimes,
+  };
+}
+
