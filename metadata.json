@@ -1,0 +1,6 @@
+{
+  "name": "AvivBell",
+  "description": "Offline-ready iOS & Android PWA that monitors your Aviv Raanana classes on Shahaf and alerts you when lessons are canceled or changed.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

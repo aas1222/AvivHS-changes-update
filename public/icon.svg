@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0F172A"/>
+  <rect x="40" y="40" width="432" height="432" rx="88" fill="#1E293B" stroke="#334155" stroke-width="4"/>
+  <!-- Minimalist schedule grid lines -->
+  <rect x="112" y="136" width="288" height="240" rx="28" fill="#0F172A" stroke="#3B82F6" stroke-width="10"/>
+  <line x1="112" y1="208" x2="400" y2="208" stroke="#334155" stroke-width="8"/>
+  <line x1="208" y1="136" x2="208" y2="376" stroke="#334155" stroke-width="8"/>
+  <line x1="304" y1="136" x2="304" y2="376" stroke="#334155" stroke-width="8"/>
+  <!-- Bell alert badge centered -->
+  <circle cx="348" cy="168" r="54" fill="#2563EB" stroke="#0F172A" stroke-width="10"/>
+  <path d="M348 138c-12.15 0-22 9.85-22 22v14l-6 9v5h56v-5l-6-9v-14c0-12.15-9.85-22-22-22z" fill="#FFFFFF"/>
+  <path d="M339 194a9 9 0 0 0 18 0h-18z" fill="#FFFFFF"/>
+  <!-- Active lesson bars -->
+  <rect x="132" y="232" width="56" height="24" rx="6" fill="#3B82F6"/>
+  <rect x="228" y="232" width="56" height="24" rx="6" fill="#E2E8F0"/>
+  <rect x="132" y="280" width="56" height="24" rx="6" fill="#E2E8F0"/>
+  <rect x="228" y="280" width="56" height="24" rx="6" fill="#F59E0B"/>
+  <rect x="324" y="280" width="56" height="24" rx="6" fill="#EF4444"/>
+</svg>
