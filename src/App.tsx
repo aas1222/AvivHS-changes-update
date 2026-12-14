@@ -31,6 +31,13 @@ import {
   getNextScheduledRun,
 } from './utils/scheduler';
 import {
+  getExistingPushSubscription,
+  sendServerTestPush,
+  subscribeDeviceToPush,
+  syncPushSubscription,
+  unsubscribeDeviceFromPush,
+} from './utils/pushClient';
+import {
   loadAlerts,
   loadCachedClasses,
   loadCachedSchedule,
@@ -81,6 +88,9 @@ export default function App() {
   const [liveToast, setLiveToast] = useState<{ title: string; body: string } | null>(
     null
   );
+  const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
+  const [pushBusy, setPushBusy] = useState<boolean>(false);
+  const [pushError, setPushError] = useState<string | null>(null);
 
   const seenFingerprintsRef = useRef<Set<string>>(
     new Set(loadSeenFingerprints())
@@ -91,9 +101,12 @@ export default function App() {
   const configRef = useRef(config);
   configRef.current = config;
 
-  // Register PWA Service Worker for full offline iOS/Android support
+  // Register PWA Service Worker for full offline iOS/Android + Push support
   useEffect(() => {
     registerSW({ immediate: true });
+    void getExistingPushSubscription().then((sub) => {
+      setPushSubscribed(Boolean(sub));
+    });
   }, []);
 
   const updateConfig = useCallback((partial: Partial<AutomationConfig>) => {
@@ -168,6 +181,36 @@ export default function App() {
     []
   );
 
+  const handleEnablePush = useCallback(async () => {
+    setPushBusy(true);
+    setPushError(null);
+    const res = await subscribeDeviceToPush(
+      configRef.current,
+      Array.from(seenFingerprintsRef.current)
+    );
+    setPushBusy(false);
+    if (res.ok) {
+      setPushSubscribed(true);
+      updateConfig({ notifyBrowser: true });
+    } else {
+      setPushError(res.error || 'Could not enable push notifications');
+    }
+  }, [updateConfig]);
+
+  const handleDisablePush = useCallback(async () => {
+    setPushBusy(true);
+    setPushError(null);
+    await unsubscribeDeviceFromPush();
+    setPushSubscribed(false);
+    setPushBusy(false);
+  }, []);
+
+  // Keep server push subscription synced whenever classes, tracks, or schedule times change
+  useEffect(() => {
+    if (!pushSubscribed || !isOnline) return;
+    void syncPushSubscription(config, Array.from(seenFingerprintsRef.current));
+  }, [config, pushSubscribed, isOnline]);
+
   const injectTestAlert = useCallback(() => {
     const cfg = configRef.current;
     const now = new Date();
@@ -215,8 +258,30 @@ export default function App() {
       return updated;
     });
 
-    notifyDevice(testAlert.title, `${testAlert.detail} (${testAlert.hourLabel})`);
-  }, [alerts.length, classes, notifyDevice, schedule]);
+    const bodyText = `${testAlert.detail} (${testAlert.hourLabel})`;
+
+    if (pushSubscribed && isOnline) {
+      // Trigger real Web Push through Service Worker + play sound/toast in app
+      setLiveToast({ title: testAlert.title, body: bodyText });
+      setTimeout(() => {
+        setLiveToast((current) =>
+          current?.title === testAlert.title && current?.body === bodyText
+            ? null
+            : current
+        );
+      }, 5000);
+      if (cfg.notifySound) {
+        playAlertChime();
+      }
+      void sendServerTestPush(testAlert.title, bodyText).then((res) => {
+        if (!res.ok) {
+          notifyDevice(testAlert.title, bodyText);
+        }
+      });
+    } else {
+      notifyDevice(testAlert.title, bodyText);
+    }
+  }, [alerts.length, classes, isOnline, notifyDevice, pushSubscribed, schedule]);
 
   const runScheduleCheck = useCallback(
     async (targetWeek = weekOffset, emitNewAlerts = true) => {
@@ -679,9 +744,14 @@ export default function App() {
             shahafUpdatedAt={schedule?.shahafUpdatedAt ?? null}
             nextRunLabel={nextRunLabel}
             secondsUntilNextCheck={secondsUntilNextCheck}
+            pushSubscribed={pushSubscribed}
+            pushBusy={pushBusy}
+            pushError={pushError}
             onUpdateConfig={updateConfig}
             onCheckNow={() => runScheduleCheck(0, true)}
             onInjectTestAlert={injectTestAlert}
+            onEnablePush={handleEnablePush}
+            onDisablePush={handleDisablePush}
           />
         )}
       </main>

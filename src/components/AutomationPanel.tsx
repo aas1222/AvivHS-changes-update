@@ -23,9 +23,14 @@ interface AutomationPanelProps {
   shahafUpdatedAt: string | null;
   nextRunLabel: string;
   secondsUntilNextCheck: number | null;
+  pushSubscribed: boolean;
+  pushBusy: boolean;
+  pushError: string | null;
   onUpdateConfig: (partial: Partial<AutomationConfig>) => void;
   onCheckNow: () => void;
   onInjectTestAlert: () => void;
+  onEnablePush: () => void;
+  onDisablePush: () => void;
 }
 
 const WEEK_DAYS = [
@@ -48,34 +53,21 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
   shahafUpdatedAt,
   nextRunLabel,
   secondsUntilNextCheck,
+  pushSubscribed,
+  pushBusy,
+  pushError,
   onUpdateConfig,
   onCheckNow,
   onInjectTestAlert,
+  onEnablePush,
+  onDisablePush,
 }) => {
   const [newTimeInput, setNewTimeInput] = useState('16:00');
   const [customMinutes, setCustomMinutes] = useState(String(config.intervalMinutes));
-  const [notifPermission, setNotifPermission] = useState<string>(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      return Notification.permission;
-    }
-    return 'unsupported';
-  });
-
-  const handleRequestPermission = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) {
-      setNotifPermission('unsupported');
-      return;
-    }
-    try {
-      const result = await Notification.requestPermission();
-      setNotifPermission(result);
-      if (result === 'granted') {
-        onUpdateConfig({ notifyBrowser: true });
-      }
-    } catch {
-      setNotifPermission('denied');
-    }
-  };
+  const notifPermission =
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported';
 
   const sortedTimes = getSortedScheduledTimes(config.scheduledTimes);
 
@@ -428,24 +420,36 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-slate-200 p-4">
             <div className="flex items-start gap-3">
-              {config.notifyBrowser ? (
+              {pushSubscribed || config.notifyBrowser ? (
                 <Bell className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" />
               ) : (
                 <BellOff className="h-5 w-5 text-slate-400 shrink-0 mt-0.5" />
               )}
               <div>
-                <div className="text-sm font-semibold text-slate-900">
-                  On-Device Notifications
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900">
+                    Push Notifications
+                  </span>
+                  {pushSubscribed && (
+                    <span className="text-xs font-semibold text-emerald-700">
+                      · Active on this device
+                    </span>
+                  )}
                 </div>
                 <div className="mt-0.5 text-xs text-slate-500">
-                  {notifPermission === 'granted'
-                    ? 'Notifications are permitted on this device.'
+                  {pushSubscribed
+                    ? 'Background push alerts are enabled even when AvivBell is closed.'
                     : notifPermission === 'denied'
                       ? 'Notifications are blocked in browser/system settings.'
                       : notifPermission === 'unsupported'
-                        ? 'On iOS, install AvivBell to your Home Screen first to enable notifications.'
-                        : 'Grant permission so your phone or computer alerts you immediately.'}
+                        ? 'On iOS, install AvivBell to your Home Screen first to enable Push Notifications.'
+                        : 'Subscribe this device to receive real push notifications when lessons change.'}
                 </div>
+                {pushError && (
+                  <div className="mt-1.5 text-xs font-medium text-red-600">
+                    {pushError}
+                  </div>
+                )}
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -456,28 +460,23 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
               >
                 Inject Test Alert
               </button>
-              {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
+              {!pushSubscribed ? (
                 <button
                   type="button"
-                  onClick={handleRequestPermission}
-                  className="min-h-[40px] rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap"
+                  onClick={onEnablePush}
+                  disabled={pushBusy || !isOnline}
+                  className="min-h-[40px] rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
                 >
-                  Allow Alerts
+                  {pushBusy ? 'Enabling...' : 'Enable Push'}
                 </button>
-              )}
-              {notifPermission === 'granted' && (
+              ) : (
                 <button
                   type="button"
-                  onClick={() =>
-                    onUpdateConfig({ notifyBrowser: !config.notifyBrowser })
-                  }
-                  className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    config.notifyBrowser
-                      ? 'bg-slate-900 text-white'
-                      : 'border border-slate-200 bg-white text-slate-600'
-                  }`}
+                  onClick={onDisablePush}
+                  disabled={pushBusy}
+                  className="min-h-[40px] rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                 >
-                  {config.notifyBrowser ? 'On' : 'Off'}
+                  {pushBusy ? 'Updating...' : 'Push On'}
                 </button>
               )}
             </div>

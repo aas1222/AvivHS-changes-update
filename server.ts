@@ -16,6 +16,14 @@ import type {
   TimetableRow,
   UniqueLessonTrack,
 } from './src/types/schedule.ts';
+import {
+  getVapidPublicKey,
+  removeSubscriber,
+  runServerPushTick,
+  sendPushNotification,
+  upsertSubscriber,
+  validateSubscriptionPayload,
+} from './server-push.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -303,6 +311,122 @@ async function startServer() {
     }
   });
 
+  async function buildSchedulePayload(
+    requestedIds: string[],
+    weekOffset: number
+  ): Promise<ScheduleResponse> {
+    const { classes: allClasses } = await getSchoolClasses(false);
+    const classById = new Map(allClasses.map((c) => [c.id, c]));
+    const targetClasses = requestedIds
+      .map((id) => classById.get(id))
+      .filter((c): c is SchoolClass => Boolean(c));
+
+    if (targetClasses.length === 0) {
+      throw new Error('Requested classes not found on Shahaf');
+    }
+
+    const classesData = await Promise.all(
+      targetClasses.map((cls) => fetchClassSchedule(cls, weekOffset))
+    );
+
+    const trackMap = new Map<string, UniqueLessonTrack>();
+    const allChanges: StructuredChangeItem[] = [];
+    const seenChangeSignatures = new Set<string>();
+
+    let latestShahafUpdate: string | null = null;
+
+    for (const clsData of classesData) {
+      if (clsData.shahafUpdatedAt && !latestShahafUpdate) {
+        latestShahafUpdate = clsData.shahafUpdatedAt;
+      }
+
+      const gridKeysByDateHour = new Set<string>();
+
+      for (const row of clsData.rows) {
+        for (const cell of row.cells) {
+          for (const lesson of cell.lessons) {
+            const existing = trackMap.get(lesson.key);
+            if (existing) {
+              existing.weeklyCount += 1;
+              if (lesson.room && !existing.rooms.includes(lesson.room)) {
+                existing.rooms.push(lesson.room);
+              }
+            } else {
+              trackMap.set(lesson.key, {
+                key: lesson.key,
+                subject: lesson.subject,
+                teacher: lesson.teacher,
+                rooms: lesson.room ? [lesson.room] : [],
+                classId: clsData.classId,
+                className: clsData.className,
+                weeklyCount: 1,
+              });
+            }
+          }
+
+          for (const cellCh of cell.changes) {
+            const dmMatch = cellCh.dayLabel.match(/(\d{1,2}\.\d{1,2})/);
+            const dm = dmMatch ? dmMatch[1] : cellCh.dayLabel;
+            gridKeysByDateHour.add(`${dm}|${cellCh.hourLabel}|${cellCh.text}`);
+
+            const sig = `grid|${cellCh.classId}|${cellCh.dayLabel}|${cellCh.hourLabel}|${cellCh.text}`;
+            if (!seenChangeSignatures.has(sig)) {
+              seenChangeSignatures.add(sig);
+              allChanges.push({
+                id: cellCh.id,
+                classId: cellCh.classId,
+                className: cellCh.className,
+                date: cellCh.dayLabel,
+                hour: `שיעור ${cellCh.hourLabel}`,
+                text: cellCh.text,
+                kind: cellCh.kind,
+                dayLabel: cellCh.dayLabel,
+                timeRange:
+                  cellCh.startTime && cellCh.endTime
+                    ? `${cellCh.startTime}–${cellCh.endTime}`
+                    : undefined,
+              });
+            }
+          }
+        }
+      }
+
+      if (weekOffset === 0) {
+        for (const ch of clsData.changesList) {
+          const dmMatch = ch.date.match(/^(\d{1,2}\.\d{1,2})/);
+          const dm = dmMatch ? dmMatch[1] : ch.date;
+          const hrNum = ch.hour.replace(/[^\d]/g, '');
+          const alreadyInGrid = Array.from(gridKeysByDateHour).some((gk) => {
+            const [gDm, gHr, gText] = gk.split('|');
+            if (gDm !== dm || gHr !== hrNum) return false;
+            const tokens = ch.text.split(/[,\s]+/).filter((w) => w.length >= 2);
+            return tokens.some((tok) => gText.includes(tok));
+          });
+          if (alreadyInGrid) continue;
+
+          const sig = `list|${ch.classId}|${ch.date}|${ch.hour}|${ch.text}`;
+          if (!seenChangeSignatures.has(sig)) {
+            seenChangeSignatures.add(sig);
+            allChanges.push(ch);
+          }
+        }
+      }
+    }
+
+    const uniqueLessons = Array.from(trackMap.values()).sort((a, b) =>
+      a.subject.localeCompare(b.subject, 'he')
+    );
+
+    return {
+      weekOffset,
+      fetchedAt: new Date().toISOString(),
+      shahafUpdatedAt: latestShahafUpdate,
+      classesData,
+      uniqueLessons,
+      allChanges,
+    };
+  }
+
   app.get('/api/schedule', async (req, res) => {
     try {
       const rawClasses = typeof req.query.classes === 'string' ? req.query.classes.trim() : '5';
@@ -315,127 +439,89 @@ async function startServer() {
       const rawWeek = typeof req.query.week === 'string' ? Number.parseInt(req.query.week, 10) : 0;
       const weekOffset = Number.isNaN(rawWeek) ? 0 : Math.max(-4, Math.min(4, rawWeek));
 
-      const { classes: allClasses } = await getSchoolClasses(false);
-      const classById = new Map(allClasses.map((c) => [c.id, c]));
-      const targetClasses = requestedIds
-        .map((id) => classById.get(id))
-        .filter((c): c is SchoolClass => Boolean(c));
-
-      if (targetClasses.length === 0) {
-        res.status(404).json({ error: 'Requested classes not found on Shahaf' });
-        return;
-      }
-
-      const classesData = await Promise.all(
-        targetClasses.map((cls) => fetchClassSchedule(cls, weekOffset))
-      );
-
-      // Deduplicate unique lessons across selected classes
-      const trackMap = new Map<string, UniqueLessonTrack>();
-      const allChanges: StructuredChangeItem[] = [];
-      const seenChangeSignatures = new Set<string>();
-
-      let latestShahafUpdate: string | null = null;
-
-      for (const clsData of classesData) {
-        if (clsData.shahafUpdatedAt && !latestShahafUpdate) {
-          latestShahafUpdate = clsData.shahafUpdatedAt;
-        }
-
-        const gridKeysByDateHour = new Set<string>();
-
-        for (const row of clsData.rows) {
-          for (const cell of row.cells) {
-            for (const lesson of cell.lessons) {
-              const existing = trackMap.get(lesson.key);
-              if (existing) {
-                existing.weeklyCount += 1;
-                if (lesson.room && !existing.rooms.includes(lesson.room)) {
-                  existing.rooms.push(lesson.room);
-                }
-              } else {
-                trackMap.set(lesson.key, {
-                  key: lesson.key,
-                  subject: lesson.subject,
-                  teacher: lesson.teacher,
-                  rooms: lesson.room ? [lesson.room] : [],
-                  classId: clsData.classId,
-                  className: clsData.className,
-                  weeklyCount: 1,
-                });
-              }
-            }
-
-            for (const cellCh of cell.changes) {
-              // Extract DD.MM from dayLabel e.g. "יום שני 14.12"
-              const dmMatch = cellCh.dayLabel.match(/(\d{1,2}\.\d{1,2})/);
-              const dm = dmMatch ? dmMatch[1] : cellCh.dayLabel;
-              gridKeysByDateHour.add(`${dm}|${cellCh.hourLabel}|${cellCh.text}`);
-
-              const sig = `grid|${cellCh.classId}|${cellCh.dayLabel}|${cellCh.hourLabel}|${cellCh.text}`;
-              if (!seenChangeSignatures.has(sig)) {
-                seenChangeSignatures.add(sig);
-                allChanges.push({
-                  id: cellCh.id,
-                  classId: cellCh.classId,
-                  className: cellCh.className,
-                  date: cellCh.dayLabel,
-                  hour: `שיעור ${cellCh.hourLabel}`,
-                  text: cellCh.text,
-                  kind: cellCh.kind,
-                  dayLabel: cellCh.dayLabel,
-                  timeRange:
-                    cellCh.startTime && cellCh.endTime
-                      ? `${cellCh.startTime}–${cellCh.endTime}`
-                      : undefined,
-                });
-              }
-            }
-          }
-        }
-
-        // Supplement with any tab=changes item that isn't already represented in the grid for that day & hour
-        if (weekOffset === 0) {
-          for (const ch of clsData.changesList) {
-            const dmMatch = ch.date.match(/^(\d{1,2}\.\d{1,2})/);
-            const dm = dmMatch ? dmMatch[1] : ch.date;
-            const hrNum = ch.hour.replace(/[^\d]/g, '');
-            const alreadyInGrid = Array.from(gridKeysByDateHour).some((gk) => {
-              const [gDm, gHr, gText] = gk.split('|');
-              if (gDm !== dm || gHr !== hrNum) return false;
-              // Match if teacher name or keyword overlaps
-              const tokens = ch.text.split(/[,\s]+/).filter((w) => w.length >= 2);
-              return tokens.some((tok) => gText.includes(tok));
-            });
-            if (alreadyInGrid) continue;
-
-            const sig = `list|${ch.classId}|${ch.date}|${ch.hour}|${ch.text}`;
-            if (!seenChangeSignatures.has(sig)) {
-              seenChangeSignatures.add(sig);
-              allChanges.push(ch);
-            }
-          }
-        }
-      }
-
-      const uniqueLessons = Array.from(trackMap.values()).sort((a, b) =>
-        a.subject.localeCompare(b.subject, 'he')
-      );
-
-      const payload: ScheduleResponse = {
-        weekOffset,
-        fetchedAt: new Date().toISOString(),
-        shahafUpdatedAt: latestShahafUpdate,
-        classesData,
-        uniqueLessons,
-        allChanges,
-      };
-
+      const payload = await buildSchedulePayload(requestedIds, weekOffset);
       res.json(payload);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch schedule from Shahaf';
-      res.status(502).json({ error: message });
+      const status = message.includes('not found') ? 404 : 502;
+      res.status(status).json({ error: message });
     }
+  });
+
+  // Web Push endpoints
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    try {
+      res.json({ publicKey: getVapidPublicKey() });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to load VAPID key';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/push/subscribe', (req, res) => {
+    const valid = validateSubscriptionPayload(req.body);
+    if (!valid) {
+      res.status(400).json({ error: 'Invalid push subscription payload' });
+      return;
+    }
+    upsertSubscriber(valid);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/unsubscribe', (req, res) => {
+    const endpoint =
+      req.body && typeof req.body.endpoint === 'string' ? req.body.endpoint.trim() : '';
+    if (!endpoint) {
+      res.status(400).json({ error: 'Missing endpoint' });
+      return;
+    }
+    removeSubscriber(endpoint);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/test', async (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const sub = body?.subscription as
+      | { endpoint?: string; keys?: { p256dh?: string; auth?: string } }
+      | undefined;
+    if (
+      !sub ||
+      typeof sub.endpoint !== 'string' ||
+      typeof sub.keys?.p256dh !== 'string' ||
+      typeof sub.keys?.auth !== 'string'
+    ) {
+      res.status(400).json({ error: 'Valid PushSubscription is required' });
+      return;
+    }
+
+    const valid = validateSubscriptionPayload({
+      subscription: sub,
+      config: {},
+    });
+    if (!valid) {
+      res.status(400).json({ error: 'Invalid PushSubscription endpoint' });
+      return;
+    }
+
+    const title =
+      typeof body?.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : 'AvivBell Push Alert';
+    const messageBody =
+      typeof body?.body === 'string' && body.body.trim()
+        ? body.body.trim().slice(0, 240)
+        : 'Push notifications are active for your selected classes.';
+
+    const result = await sendPushNotification(
+      { endpoint: valid.endpoint, keys: valid.keys },
+      { title, body: messageBody, url: '/' }
+    );
+
+    if (!result.ok) {
+      res.status(result.gone ? 410 : 502).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   const httpServer = http.createServer(app);
@@ -461,6 +547,9 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AvivBell server listening on http://0.0.0.0:${PORT}`);
+    setInterval(() => {
+      void runServerPushTick((classIds) => buildSchedulePayload(classIds, 0));
+    }, 60_000);
   });
 }
 
