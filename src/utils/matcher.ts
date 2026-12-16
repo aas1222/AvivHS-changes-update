@@ -2,12 +2,92 @@ import type {
   AutomationConfig,
   ChangeKind,
   ParsedLesson,
+  ScheduleResponse,
   StructuredChangeItem,
   UniqueLessonTrack,
 } from '../types/schedule';
 
 export function buildChangeFingerprint(change: StructuredChangeItem): string {
   return `${change.classId}::${change.date}::${change.hour}::${change.text}`.trim();
+}
+
+export interface TargetDateInfo {
+  day: number;
+  month: number;
+  year: number;
+  dayOfWeek: number;
+  dateStamp: string;
+}
+
+export function getTargetDateInfo(
+  now: Date,
+  offsetDays: number,
+  timeZone?: string
+): TargetDateInfo {
+  let y: number;
+  let m: number;
+  let d: number;
+
+  if (timeZone) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const map = new Map(parts.map((p) => [p.type, p.value]));
+    y = Number(map.get('year') ?? now.getUTCFullYear());
+    m = Number(map.get('month') ?? now.getUTCMonth() + 1);
+    d = Number(map.get('day') ?? now.getUTCDate());
+  } else {
+    y = now.getFullYear();
+    m = now.getMonth() + 1;
+    d = now.getDate();
+  }
+
+  // Use UTC noon to avoid DST boundary shifts when adding days
+  const shifted = new Date(Date.UTC(y, m - 1, d + offsetDays, 12, 0, 0));
+  const ty = shifted.getUTCFullYear();
+  const tm = shifted.getUTCMonth() + 1;
+  const td = shifted.getUTCDate();
+  return {
+    day: td,
+    month: tm,
+    year: ty,
+    dayOfWeek: shifted.getUTCDay(),
+    dateStamp: `${ty}-${String(tm).padStart(2, '0')}-${String(td).padStart(2, '0')}`,
+  };
+}
+
+export function extractDayMonthFromLabel(text: string): { day: number; month: number } | null {
+  const match = text.match(/(\d{1,2})\.(\d{1,2})/);
+  if (!match) return null;
+  const day = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  if (Number.isNaN(day) || Number.isNaN(month)) return null;
+  return { day, month };
+}
+
+export function isChangeOnDate(
+  change: StructuredChangeItem,
+  targetDay: number,
+  targetMonth: number
+): boolean {
+  const dm = extractDayMonthFromLabel(change.date || change.dayLabel || '');
+  return Boolean(dm && dm.day === targetDay && dm.month === targetMonth);
+}
+
+export function doesScheduleContainDate(
+  schedule: ScheduleResponse,
+  targetDay: number,
+  targetMonth: number
+): boolean {
+  return schedule.classesData.some((cls) =>
+    cls.days.some((col) => {
+      const dm = extractDayMonthFromLabel(col.label);
+      return Boolean(dm && dm.day === targetDay && dm.month === targetMonth);
+    })
+  );
 }
 
 export function matchesLesson(

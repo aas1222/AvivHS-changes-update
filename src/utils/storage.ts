@@ -19,6 +19,8 @@ export const DEFAULT_CONFIG: AutomationConfig = {
   enabled: false,
   scheduleMode: 'scheduled',
   scheduledTimes: ['08:00', '22:00'],
+  notifyFollowingDay: true,
+  followingDayTime: '20:00',
   activeDays: [0, 1, 2, 3, 4, 5], // Sunday - Friday
   catchUpOnResume: true,
   intervalMinutes: 15,
@@ -56,6 +58,15 @@ export function loadConfig(): AutomationConfig {
       Array.isArray(parsed.scheduledTimes) && parsed.scheduledTimes.length > 0
         ? parsed.scheduledTimes
         : DEFAULT_CONFIG.scheduledTimes,
+    notifyFollowingDay:
+      typeof parsed.notifyFollowingDay === 'boolean'
+        ? parsed.notifyFollowingDay
+        : DEFAULT_CONFIG.notifyFollowingDay,
+    followingDayTime:
+      typeof parsed.followingDayTime === 'string' &&
+      /^\d{2}:\d{2}$/.test(parsed.followingDayTime)
+        ? parsed.followingDayTime
+        : DEFAULT_CONFIG.followingDayTime,
     activeDays:
       Array.isArray(parsed.activeDays) && parsed.activeDays.length > 0
         ? parsed.activeDays

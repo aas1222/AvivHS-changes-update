@@ -107,6 +107,8 @@ export interface AutomationConfig {
   enabled: boolean;
   scheduleMode: ScheduleMode;
   scheduledTimes: string[]; // "HH:MM" 24-hour local times, e.g. ["08:00", "22:00"]
+  notifyFollowingDay: boolean;
+  followingDayTime: string; // "HH:MM" 24-hour local time, default "20:00"
   activeDays: number[]; // 0 (Sun) .. 6 (Sat)
   catchUpOnResume: boolean;
   intervalMinutes: number;

@@ -13,7 +13,10 @@ import type {
 import {
   buildChangeFingerprint,
   doesChangeAffectUser,
+  doesScheduleContainDate,
   formatChangeKindLabel,
+  getTargetDateInfo,
+  isChangeOnDate,
 } from './src/utils/matcher.ts';
 
 export interface StoredPushSubscription {
@@ -204,10 +207,18 @@ export function validateSubscriptionPayload(body: unknown): {
       ? Math.max(1, Math.min(240, Math.round(cfg.intervalMinutes)))
       : 15;
 
+  const notifyFollowingDay = cfg?.notifyFollowingDay !== false;
+  const followingDayTime =
+    typeof cfg?.followingDayTime === 'string' && /^\d{2}:\d{2}$/.test(cfg.followingDayTime)
+      ? cfg.followingDayTime
+      : '20:00';
+
   const cleanConfig: AutomationConfig = {
     enabled: Boolean(cfg?.enabled),
     scheduleMode,
     scheduledTimes,
+    notifyFollowingDay,
+    followingDayTime,
     activeDays,
     catchUpOnResume: cfg?.catchUpOnResume !== false,
     intervalMinutes,
@@ -374,22 +385,29 @@ function getLocalClockInZone(now: Date, timeZone: string): {
 }
 
 export async function runServerPushTick(
-  fetchScheduleForClasses: (classIds: string[]) => Promise<ScheduleResponse>
+  fetchScheduleForClasses: (classIds: string[], weekOffset?: number) => Promise<ScheduleResponse>
 ): Promise<void> {
   const s = loadOrInitStore();
   if (s.subscribers.length === 0) return;
 
   const now = new Date();
   const nowMs = now.getTime();
-  const dueSubscribers: StoredPushSubscription[] = [];
+  const dueTasks: Array<{
+    sub: StoredPushSubscription;
+    runRegularCheck: boolean;
+    runFollowingDayCheck: boolean;
+    tomorrowInfo: ReturnType<typeof getTargetDateInfo>;
+  }> = [];
 
   for (const sub of s.subscribers) {
     if (!sub.config.enabled || sub.config.selectedClassIds.length === 0) {
       continue;
     }
 
-    let isDue = false;
+    let runRegularCheck = false;
+    let runFollowingDayCheck = false;
     const { hhmm, dayOfWeek, dateKey } = getLocalClockInZone(now, sub.timeZone);
+    const tomorrowInfo = getTargetDateInfo(now, 1, sub.timeZone);
 
     if (
       (sub.config.scheduleMode === 'scheduled' ||
@@ -399,7 +417,7 @@ export async function runServerPushTick(
       !sub.triggeredSlots.includes(dateKey)
     ) {
       sub.triggeredSlots = [...sub.triggeredSlots.slice(-60), dateKey];
-      isDue = true;
+      runRegularCheck = true;
     }
 
     if (
@@ -408,34 +426,81 @@ export async function runServerPushTick(
     ) {
       const intervalMs = Math.max(1, sub.config.intervalMinutes) * 60 * 1000;
       if (nowMs - sub.lastCheckedAt >= intervalMs) {
-        isDue = true;
+        runRegularCheck = true;
       }
     }
 
-    if (isDue) {
-      dueSubscribers.push(sub);
+    const followingDayTime = sub.config.followingDayTime || '20:00';
+    const tomorrowSlotKey = `tomorrow::${dateKey}`;
+    if (
+      sub.config.notifyFollowingDay !== false &&
+      sub.config.activeDays.includes(tomorrowInfo.dayOfWeek) &&
+      followingDayTime === hhmm &&
+      !sub.triggeredSlots.includes(tomorrowSlotKey)
+    ) {
+      sub.triggeredSlots = [...sub.triggeredSlots.slice(-60), tomorrowSlotKey];
+      runFollowingDayCheck = true;
+    }
+
+    if (runRegularCheck || runFollowingDayCheck) {
+      dueTasks.push({ sub, runRegularCheck, runFollowingDayCheck, tomorrowInfo });
     }
   }
 
-  if (dueSubscribers.length === 0) return;
+  if (dueTasks.length === 0) return;
 
   const scheduleCache = new Map<string, ScheduleResponse>();
   let storeChanged = false;
 
-  for (const sub of dueSubscribers) {
+  const getCachedWeek = async (
+    classIds: string[],
+    weekOffset: number
+  ): Promise<ScheduleResponse> => {
+    const cacheKey = `${[...classIds].sort().join(',')}::w${weekOffset}`;
+    const existing = scheduleCache.get(cacheKey);
+    if (existing) return existing;
+    const fetched = await fetchScheduleForClasses(classIds, weekOffset);
+    scheduleCache.set(cacheKey, fetched);
+    return fetched;
+  };
+
+  for (const task of dueTasks) {
+    const { sub, runRegularCheck, runFollowingDayCheck, tomorrowInfo } = task;
     try {
-      const cacheKey = [...sub.config.selectedClassIds].sort().join(',');
-      let schedule = scheduleCache.get(cacheKey);
-      if (!schedule) {
-        schedule = await fetchScheduleForClasses(sub.config.selectedClassIds);
-        scheduleCache.set(cacheKey, schedule);
+      const week0 = await getCachedWeek(sub.config.selectedClassIds, 0);
+      const schedules: ScheduleResponse[] = [week0];
+
+      // If tomorrow falls outside week 0 (e.g., Saturday evening checking Sunday), also fetch week 1
+      if (!doesScheduleContainDate(week0, tomorrowInfo.day, tomorrowInfo.month)) {
+        try {
+          const week1 = await getCachedWeek(sub.config.selectedClassIds, 1);
+          schedules.push(week1);
+        } catch {
+          // Proceed with week0 if week1 fails
+        }
       }
+
+      const combinedTracksMap = new Map(
+        schedules.flatMap((sc) => sc.uniqueLessons.map((t) => [t.key, t] as const))
+      );
+      const combinedTracks = Array.from(combinedTracksMap.values());
+
+      const combinedChangesMap = new Map<string, StructuredChangeItem>();
+      for (const sc of schedules) {
+        for (const ch of sc.allChanges) {
+          const fp = buildChangeFingerprint(ch);
+          if (!combinedChangesMap.has(fp)) {
+            combinedChangesMap.set(fp, ch);
+          }
+        }
+      }
+      const allChanges = Array.from(combinedChangesMap.values());
 
       sub.lastCheckedAt = nowMs;
       storeChanged = true;
 
-      const matchingChanges: StructuredChangeItem[] = schedule.allChanges.filter(
-        (ch) => doesChangeAffectUser(ch, schedule!.uniqueLessons, sub.config)
+      const matchingChanges: StructuredChangeItem[] = allChanges.filter((ch) =>
+        doesChangeAffectUser(ch, combinedTracks, sub.config)
       );
 
       const seenSet = new Set(sub.seenFingerprints);
@@ -454,7 +519,29 @@ export async function runServerPushTick(
 
       sub.seenFingerprints = Array.from(seenSet).slice(-400);
 
-      if (newChanges.length > 0) {
+      const tomorrowChanges = runFollowingDayCheck
+        ? matchingChanges.filter((ch) =>
+            isChangeOnDate(ch, tomorrowInfo.day, tomorrowInfo.month)
+          )
+        : [];
+
+      if (runFollowingDayCheck && tomorrowChanges.length > 0) {
+        const first = tomorrowChanges[0];
+        const meta = formatChangeKindLabel(first.kind);
+        const title =
+          tomorrowChanges.length === 1
+            ? `Tomorrow · ${meta.label} (${first.className})`
+            : `Tomorrow: ${tomorrowChanges.length} Changes (${first.className})`;
+        const body =
+          tomorrowChanges.length === 1
+            ? `${first.text} (${first.date} · ${first.hour})`
+            : `${first.text} and ${tomorrowChanges.length - 1} more for tomorrow`;
+
+        await sendPushNotification(
+          { endpoint: sub.endpoint, keys: sub.keys },
+          { title, body, url: '/' }
+        );
+      } else if (runRegularCheck && newChanges.length > 0) {
         const first = newChanges[0];
         const meta = formatChangeKindLabel(first.kind);
         const title =

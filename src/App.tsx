@@ -22,11 +22,15 @@ import type {
 import {
   buildChangeFingerprint,
   doesChangeAffectUser,
+  doesScheduleContainDate,
   formatChangeKindLabel,
   getMatchingTracksForChange,
+  getTargetDateInfo,
+  isChangeOnDate,
   playAlertChime,
 } from './utils/matcher';
 import {
+  findDueFollowingDaySlot,
   findDueScheduledSlot,
   getNextScheduledRun,
 } from './utils/scheduler';
@@ -308,7 +312,11 @@ export default function App() {
   }, [alerts.length, classes, isOnline, notifyDevice, pushSubscribed, schedule]);
 
   const runScheduleCheck = useCallback(
-    async (targetWeek = weekOffset, emitNewAlerts = true) => {
+    async (
+      targetWeek = weekOffset,
+      emitNewAlerts = true,
+      isFollowingDayTrigger = false
+    ) => {
       const cfg = configRef.current;
       if (cfg.selectedClassIds.length === 0) return;
 
@@ -331,14 +339,47 @@ export default function App() {
           saveCachedSchedule(data);
         }
 
-        const nowIso = new Date().toISOString();
+        const now = new Date();
+        const nowIso = now.toISOString();
         setLastCheckedAt(nowIso);
         saveLastCheckedAt(nowIso);
 
-        // Compare against seen fingerprints only for current week changes
+        // Compare against seen fingerprints for current week + next week if tomorrow falls in week 1
         if (targetWeek === 0) {
-          const matchingChanges = data.allChanges.filter((ch) =>
-            doesChangeAffectUser(ch, data.uniqueLessons, cfg)
+          const tomorrowInfo = getTargetDateInfo(now, 1);
+          const extraSchedules: ScheduleResponse[] = [];
+
+          if (!doesScheduleContainDate(data, tomorrowInfo.day, tomorrowInfo.month)) {
+            try {
+              const nextParams = new URLSearchParams({
+                classes: cfg.selectedClassIds.join(','),
+                week: '1',
+              });
+              const nextRes = await fetch(`/api/schedule?${nextParams.toString()}`);
+              if (nextRes.ok) {
+                extraSchedules.push((await nextRes.json()) as ScheduleResponse);
+              }
+            } catch {
+              // Proceed with week 0 if week 1 is unavailable
+            }
+          }
+
+          const allSchedules = [data, ...extraSchedules];
+          const combinedTracks = Array.from(
+            new Map(
+              allSchedules.flatMap((sc) => sc.uniqueLessons.map((t) => [t.key, t] as const))
+            ).values()
+          );
+          const combinedChanges = Array.from(
+            new Map(
+              allSchedules.flatMap((sc) =>
+                sc.allChanges.map((ch) => [buildChangeFingerprint(ch), ch] as const)
+              )
+            ).values()
+          );
+
+          const matchingChanges = combinedChanges.filter((ch) =>
+            doesChangeAffectUser(ch, combinedTracks, cfg)
           );
 
           const isFirstBaseline = seenFingerprintsRef.current.size === 0;
@@ -351,7 +392,7 @@ export default function App() {
               if (!isFirstBaseline && emitNewAlerts && cfg.enabled) {
                 const matchedTracks = getMatchingTracksForChange(
                   ch,
-                  data.uniqueLessons,
+                  combinedTracks,
                   cfg
                 );
                 const meta = formatChangeKindLabel(ch.kind);
@@ -375,13 +416,68 @@ export default function App() {
 
           saveSeenFingerprints(Array.from(seenFingerprintsRef.current));
 
+          const tomorrowChanges =
+            isFollowingDayTrigger && emitNewAlerts && cfg.enabled
+              ? matchingChanges.filter((ch) =>
+                  isChangeOnDate(ch, tomorrowInfo.day, tomorrowInfo.month)
+                )
+              : [];
+
           if (newlyDetected.length > 0) {
             setAlerts((prev) => {
               const updated = [...newlyDetected, ...prev];
               saveAlerts(updated);
               return updated;
             });
+          } else if (tomorrowChanges.length > 0) {
+            // Surface a fresh following-day reminder alert at followingDayTime
+            const first = tomorrowChanges[0];
+            const meta = formatChangeKindLabel(first.kind);
+            const matchedTracks = getMatchingTracksForChange(
+              first,
+              combinedTracks,
+              cfg
+            );
+            const summaryAlert: ChangeAlert = {
+              id: `tomorrow-${tomorrowInfo.dateStamp}-${Date.now()}`,
+              fingerprint: `tomorrow::${tomorrowInfo.dateStamp}::${buildChangeFingerprint(first)}`,
+              detectedAt: nowIso,
+              classId: first.classId,
+              className: first.className,
+              kind: first.kind,
+              title:
+                tomorrowChanges.length === 1
+                  ? `Tomorrow · ${meta.label} (${first.className})`
+                  : `Tomorrow: ${tomorrowChanges.length} Changes (${first.className})`,
+              detail:
+                tomorrowChanges.length === 1
+                  ? first.text
+                  : `${first.text} (+${tomorrowChanges.length - 1} more for tomorrow)`,
+              dateOrDay: first.date,
+              hourLabel: first.hour,
+              matchedTrackKeys: matchedTracks.map((t) => t.key),
+              read: false,
+            };
+            setAlerts((prev) => {
+              const updated = [summaryAlert, ...prev];
+              saveAlerts(updated);
+              return updated;
+            });
+          }
 
+          if (tomorrowChanges.length > 0) {
+            const first = tomorrowChanges[0];
+            const meta = formatChangeKindLabel(first.kind);
+            const summaryTitle =
+              tomorrowChanges.length === 1
+                ? `Tomorrow · ${meta.label} (${first.className})`
+                : `Tomorrow: ${tomorrowChanges.length} Changes (${first.className})`;
+            const summaryBody =
+              tomorrowChanges.length === 1
+                ? `${first.text} (${first.date} · ${first.hour})`
+                : `${first.text} and ${tomorrowChanges.length - 1} more for tomorrow`;
+            notifyDevice(summaryTitle, summaryBody);
+          } else if (newlyDetected.length > 0) {
             const first = newlyDetected[0];
             const summaryTitle =
               newlyDetected.length === 1
@@ -418,14 +514,15 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Evaluate scheduled daily slots (08:00, 22:00, custom) + interval timer + countdown
+  // Evaluate scheduled daily slots (08:00, 22:00, custom) + following-day slot (default 20:00) + interval timer
   const evaluateScheduleAndTrigger = useCallback(
     (allowCatchUp: boolean) => {
       const cfg = configRef.current;
       if (!cfg.enabled || !navigator.onLine) return;
 
       const now = new Date();
-      let shouldRun = false;
+      let shouldRunRegular = false;
+      let shouldRunFollowingDay = false;
 
       if (cfg.scheduleMode === 'scheduled' || cfg.scheduleMode === 'both') {
         const dueSlot = findDueScheduledSlot(
@@ -437,7 +534,7 @@ export default function App() {
         if (dueSlot) {
           triggeredSlotsRef.current.add(dueSlot);
           saveTriggeredSlots(Array.from(triggeredSlotsRef.current));
-          shouldRun = true;
+          shouldRunRegular = true;
         }
       }
 
@@ -447,12 +544,24 @@ export default function App() {
           ? now.getTime() - new Date(lastIso).getTime()
           : Infinity;
         if (elapsedMs >= Math.max(1, cfg.intervalMinutes) * 60 * 1000) {
-          shouldRun = true;
+          shouldRunRegular = true;
         }
       }
 
-      if (shouldRun) {
-        runScheduleCheck(0, true);
+      const dueTomorrowSlot = findDueFollowingDaySlot(
+        now,
+        cfg,
+        triggeredSlotsRef.current,
+        allowCatchUp
+      );
+      if (dueTomorrowSlot) {
+        triggeredSlotsRef.current.add(dueTomorrowSlot);
+        saveTriggeredSlots(Array.from(triggeredSlotsRef.current));
+        shouldRunFollowingDay = true;
+      }
+
+      if (shouldRunRegular || shouldRunFollowingDay) {
+        runScheduleCheck(0, true, shouldRunFollowingDay);
       }
     },
     [runScheduleCheck]
@@ -498,6 +607,8 @@ export default function App() {
     config.enabled,
     config.scheduleMode,
     config.scheduledTimes,
+    config.notifyFollowingDay,
+    config.followingDayTime,
     config.activeDays,
     config.intervalMinutes,
     config.catchUpOnResume,

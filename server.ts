@@ -582,7 +582,9 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AvivBell server listening on http://0.0.0.0:${PORT}`);
     setInterval(() => {
-      void runServerPushTick((classIds) => buildSchedulePayload(classIds, 0));
+      void runServerPushTick((classIds, weekOffset = 0) =>
+        buildSchedulePayload(classIds, weekOffset)
+      );
     }, 60_000);
   });
 }

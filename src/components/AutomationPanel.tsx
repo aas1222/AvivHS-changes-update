@@ -94,6 +94,8 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
     onUpdateConfig({
       scheduleMode: 'scheduled',
       scheduledTimes: ['08:00', '22:00'],
+      notifyFollowingDay: true,
+      followingDayTime: '20:00',
       activeDays: [0, 1, 2, 3, 4, 5],
     });
   };
@@ -138,7 +140,8 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
               )}
             </div>
             <p className="mt-1 text-sm text-slate-500">
-              Automatically checks aviv.shahaf.site at your chosen times ({sortedTimes.join(', ') || 'none'}) for cancellations and lesson changes.
+              Automatically checks aviv.shahaf.site at your chosen times ({sortedTimes.join(', ') || 'none'})
+              {config.notifyFollowingDay ? ` plus next-day alert at ${config.followingDayTime}` : ''}.
             </p>
           </div>
 
@@ -378,6 +381,61 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
             </div>
           </div>
         )}
+
+        {/* Following-Day Changes Alert (default 20:00) */}
+        <div className="border-t border-slate-100 pt-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Clock className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
+                <span className="text-sm font-semibold text-slate-900">
+                  Following-Day Changes Alert
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                Checks tomorrow&apos;s schedule (including next week on weekends) and updates you if the following day has any matching changes.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <input
+                type="time"
+                value={config.followingDayTime || '20:00'}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (/^\d{2}:\d{2}$/.test(val)) {
+                    onUpdateConfig({ followingDayTime: val });
+                  }
+                }}
+                disabled={!config.notifyFollowingDay}
+                aria-label="Following-day check time"
+                className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3 font-mono text-sm font-semibold text-slate-900 disabled:opacity-50 focus:border-blue-600 focus:outline-none"
+              />
+              {config.followingDayTime !== '20:00' && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateConfig({ followingDayTime: '20:00' })}
+                  className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  20:00
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateConfig({ notifyFollowingDay: !config.notifyFollowingDay })
+                }
+                className={`min-h-[40px] rounded-xl px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  config.notifyFollowingDay
+                    ? 'bg-slate-900 text-white'
+                    : 'border border-slate-200 bg-white text-slate-600'
+                }`}
+              >
+                {config.notifyFollowingDay ? 'On' : 'Off'}
+              </button>
+            </div>
+          </div>
+        </div>
 
         {/* Recurring Interval Settings */}
         {(config.scheduleMode === 'interval' || config.scheduleMode === 'both') && (

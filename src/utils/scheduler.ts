@@ -66,6 +66,52 @@ export function getNextScheduledRun(
     }
   }
 
+  if (
+    config.notifyFollowingDay &&
+    /^\d{2}:\d{2}$/.test(config.followingDayTime)
+  ) {
+    const activeDays = new Set(config.activeDays);
+    if (activeDays.size > 0) {
+      const [hh, mm] = config.followingDayTime.split(':').map(Number);
+      for (let dayOffset = 0; dayOffset <= 7; dayOffset++) {
+        const probeDay = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate() + dayOffset
+        );
+        const tomorrowDay = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate() + dayOffset + 1
+        );
+        if (!activeDays.has(tomorrowDay.getDay())) continue;
+
+        const candidate = new Date(
+          probeDay.getFullYear(),
+          probeDay.getMonth(),
+          probeDay.getDate(),
+          hh,
+          mm,
+          0,
+          0
+        );
+        if (candidate.getTime() > now.getTime()) {
+          const dayWord =
+            dayOffset === 0
+              ? 'Today'
+              : dayOffset === 1
+                ? 'Tomorrow'
+                : DAY_SHORT_NAMES[candidate.getDay()];
+          candidates.push({
+            date: candidate,
+            label: `${dayWord} at ${config.followingDayTime} (Next day)`,
+          });
+          break;
+        }
+      }
+    }
+  }
+
   if (config.scheduleMode === 'interval' || config.scheduleMode === 'both') {
     const intervalMs = Math.max(1, config.intervalMinutes) * 60 * 1000;
     const baseMs = lastCheckedAt
@@ -132,6 +178,36 @@ export function findDueScheduledSlot(
     }
   }
 
+  return null;
+}
+
+export function findDueFollowingDaySlot(
+  now: Date,
+  config: AutomationConfig,
+  triggeredSlots: Set<string>,
+  allowCatchUp: boolean
+): string | null {
+  if (!config.notifyFollowingDay) return null;
+  if (!/^\d{2}:\d{2}$/.test(config.followingDayTime)) return null;
+
+  const tomorrow = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + 1
+  );
+  const activeDays = new Set(config.activeDays);
+  if (!activeDays.has(tomorrow.getDay())) return null;
+
+  const [hh, mm] = config.followingDayTime.split(':').map(Number);
+  const slotMinutes = hh * 60 + mm;
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const slotKey = `tomorrow::${formatSlotKey(now, config.followingDayTime)}`;
+
+  if (triggeredSlots.has(slotKey)) return null;
+  if (nowMinutes === slotMinutes) return slotKey;
+  if (allowCatchUp && config.catchUpOnResume && nowMinutes > slotMinutes) {
+    return slotKey;
+  }
   return null;
 }
 
