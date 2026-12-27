@@ -87,8 +87,18 @@ export function isInReminderWindow(
   return nowMinutes >= startMinutes - leadMinutes && nowMinutes < startMinutes;
 }
 
+const LESSON_CHECK_PREFIX = 'lesson-check::';
+
 export function lessonCheckKey(dateStamp: string, startMinutes: number): string {
-  return `lesson-check::${dateStamp}::${startMinutes}`;
+  return `${LESSON_CHECK_PREFIX}${dateStamp}::${startMinutes}`;
+}
+
+/**
+ * Forgets which lesson hours were checked, so they are checked again with changed
+ * settings. Reminders already sent are kept and will not repeat.
+ */
+export function withoutLessonChecks(keys: Iterable<string>): string[] {
+  return Array.from(keys).filter((key) => !key.startsWith(LESSON_CHECK_PREFIX));
 }
 
 export function lessonReminderKey(dateStamp: string, startTime: string): string {
