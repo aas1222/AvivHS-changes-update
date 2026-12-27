@@ -66,13 +66,10 @@ export function getNextScheduledRun(
     }
   }
 
-  if (
-    config.notifyFollowingDay &&
-    /^\d{2}:\d{2}$/.test(config.followingDayTime)
-  ) {
+  if (config.notifyFollowingDay) {
     const activeDays = new Set(config.activeDays);
-    if (activeDays.size > 0) {
-      const [hh, mm] = config.followingDayTime.split(':').map(Number);
+    for (const hhmm of getSortedScheduledTimes(config.followingDayTimes)) {
+      const [hh, mm] = hhmm.split(':').map(Number);
       for (let dayOffset = 0; dayOffset <= 7; dayOffset++) {
         const probeDay = new Date(
           now.getFullYear(),
@@ -104,7 +101,7 @@ export function getNextScheduledRun(
                 : DAY_SHORT_NAMES[candidate.getDay()];
           candidates.push({
             date: candidate,
-            label: `${dayWord} at ${config.followingDayTime} (Next day)`,
+            label: `${dayWord} at ${hhmm} (Next day)`,
           });
           break;
         }
@@ -181,34 +178,35 @@ export function findDueScheduledSlot(
   return null;
 }
 
-export function findDueFollowingDaySlot(
+/**
+ * All next-day reminder slots due now. After being asleep past several of them,
+ * they are returned together so the caller reminds only once.
+ */
+export function findDueFollowingDaySlots(
   now: Date,
   config: AutomationConfig,
   triggeredSlots: Set<string>,
   allowCatchUp: boolean
-): string | null {
-  if (!config.notifyFollowingDay) return null;
-  if (!/^\d{2}:\d{2}$/.test(config.followingDayTime)) return null;
+): string[] {
+  if (!config.notifyFollowingDay) return [];
 
   const tomorrow = new Date(
     now.getFullYear(),
     now.getMonth(),
     now.getDate() + 1
   );
-  const activeDays = new Set(config.activeDays);
-  if (!activeDays.has(tomorrow.getDay())) return null;
+  if (!config.activeDays.includes(tomorrow.getDay())) return [];
 
-  const [hh, mm] = config.followingDayTime.split(':').map(Number);
-  const slotMinutes = hh * 60 + mm;
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  const slotKey = `tomorrow::${formatSlotKey(now, config.followingDayTime)}`;
-
-  if (triggeredSlots.has(slotKey)) return null;
-  if (nowMinutes === slotMinutes) return slotKey;
-  if (allowCatchUp && config.catchUpOnResume && nowMinutes > slotMinutes) {
-    return slotKey;
-  }
-  return null;
+  const catchUp = allowCatchUp && config.catchUpOnResume;
+  return getSortedScheduledTimes(config.followingDayTimes)
+    .filter((hhmm) => {
+      const [hh, mm] = hhmm.split(':').map(Number);
+      const slotMinutes = hh * 60 + mm;
+      return nowMinutes === slotMinutes || (catchUp && nowMinutes > slotMinutes);
+    })
+    .map((hhmm) => `tomorrow::${formatSlotKey(now, hhmm)}`)
+    .filter((key) => !triggeredSlots.has(key));
 }
 
 export function formatDuration(seconds: number | null): string {

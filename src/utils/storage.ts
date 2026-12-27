@@ -4,6 +4,12 @@ import type {
   ScheduleResponse,
   SchoolClass,
 } from '../types/schedule';
+import {
+  DEFAULT_FOLLOWING_DAY_TIMES,
+  DEFAULT_LESSON_REMINDER_MINUTES,
+  clampLessonReminderMinutes,
+  resolveFollowingDayTimes,
+} from './reminders';
 
 const KEYS = {
   CONFIG: 'avivbell_config_v1',
@@ -20,7 +26,9 @@ export const DEFAULT_CONFIG: AutomationConfig = {
   scheduleMode: 'scheduled',
   scheduledTimes: ['08:00', '22:00'],
   notifyFollowingDay: true,
-  followingDayTime: '20:00',
+  followingDayTimes: DEFAULT_FOLLOWING_DAY_TIMES,
+  notifyBeforeLesson: true,
+  beforeLessonMinutes: DEFAULT_LESSON_REMINDER_MINUTES,
   activeDays: [0, 1, 2, 3, 4, 5], // Sunday - Friday
   catchUpOnResume: true,
   intervalMinutes: 15,
@@ -62,11 +70,9 @@ export function loadConfig(): AutomationConfig {
       typeof parsed.notifyFollowingDay === 'boolean'
         ? parsed.notifyFollowingDay
         : DEFAULT_CONFIG.notifyFollowingDay,
-    followingDayTime:
-      typeof parsed.followingDayTime === 'string' &&
-      /^\d{2}:\d{2}$/.test(parsed.followingDayTime)
-        ? parsed.followingDayTime
-        : DEFAULT_CONFIG.followingDayTime,
+    followingDayTimes: resolveFollowingDayTimes(parsed),
+    notifyBeforeLesson: parsed.notifyBeforeLesson !== false,
+    beforeLessonMinutes: clampLessonReminderMinutes(parsed.beforeLessonMinutes),
     activeDays:
       Array.isArray(parsed.activeDays) && parsed.activeDays.length > 0
         ? parsed.activeDays
@@ -124,5 +130,5 @@ export function loadTriggeredSlots(): string[] {
 }
 
 export function saveTriggeredSlots(slots: string[]): void {
-  safeSet(KEYS.TRIGGERED_SLOTS, slots.slice(-100));
+  safeSet(KEYS.TRIGGERED_SLOTS, slots.slice(-300));
 }

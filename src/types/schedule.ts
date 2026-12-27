@@ -108,7 +108,9 @@ export interface AutomationConfig {
   scheduleMode: ScheduleMode;
   scheduledTimes: string[]; // "HH:MM" 24-hour local times, e.g. ["08:00", "22:00"]
   notifyFollowingDay: boolean;
-  followingDayTime: string; // "HH:MM" 24-hour local time, default "20:00"
+  followingDayTimes: string[]; // "HH:MM" 24-hour local times, default ["20:00"]
+  notifyBeforeLesson: boolean; // remind before each cancelled lesson
+  beforeLessonMinutes: number; // how long before the lesson starts, 1..240
   activeDays: number[]; // 0 (Sun) .. 6 (Sat)
   catchUpOnResume: boolean;
   intervalMinutes: number;

@@ -14,6 +14,13 @@ import {
 } from 'lucide-react';
 import type { AutomationConfig, ScheduleMode } from '../types/schedule';
 import { formatDuration, getSortedScheduledTimes } from '../utils/scheduler';
+import {
+  DEFAULT_FOLLOWING_DAY_TIMES,
+  DEFAULT_LESSON_REMINDER_MINUTES,
+  MAX_LESSON_REMINDER_MINUTES,
+  MIN_LESSON_REMINDER_MINUTES,
+  clampLessonReminderMinutes,
+} from '../utils/reminders';
 
 interface AutomationPanelProps {
   config: AutomationConfig;
@@ -47,6 +54,8 @@ const WEEK_DAYS = [
 ];
 
 const INTERVAL_PRESETS = [5, 15, 30, 60];
+const LESSON_REMINDER_PRESETS = [15, 30, 60, 120];
+const MAX_REMINDER_TIMES = 12;
 
 export const AutomationPanel: React.FC<AutomationPanelProps> = ({
   config,
@@ -69,6 +78,8 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
   onDisablePush,
 }) => {
   const [newTimeInput, setNewTimeInput] = useState('16:00');
+  const [newReminderTime, setNewReminderTime] = useState('18:00');
+  const [lessonMinutes, setLessonMinutes] = useState(String(config.beforeLessonMinutes));
   const [customMinutes, setCustomMinutes] = useState(String(config.intervalMinutes));
   const notifPermission =
     typeof window !== 'undefined' && 'Notification' in window
@@ -85,17 +96,38 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
     });
   };
 
+  const reminderTimes = getSortedScheduledTimes(config.followingDayTimes);
+
+  const handleAddReminderTime = () => {
+    if (!/^\d{2}:\d{2}$/.test(newReminderTime)) return;
+    if (reminderTimes.includes(newReminderTime)) return;
+    onUpdateConfig({
+      followingDayTimes: [...reminderTimes, newReminderTime].sort(),
+    });
+  };
+
+  const handleSetLessonMinutes = (raw: number) => {
+    const minutes = Number.isNaN(raw)
+      ? config.beforeLessonMinutes
+      : clampLessonReminderMinutes(raw);
+    setLessonMinutes(String(minutes));
+    onUpdateConfig({ beforeLessonMinutes: minutes });
+  };
+
   const handleRemoveTime = (timeToRemove: string) => {
     const next = sortedTimes.filter((t) => t !== timeToRemove);
     onUpdateConfig({ scheduledTimes: next });
   };
 
   const handleResetDefaultTimes = () => {
+    setLessonMinutes(String(DEFAULT_LESSON_REMINDER_MINUTES));
     onUpdateConfig({
       scheduleMode: 'scheduled',
       scheduledTimes: ['08:00', '22:00'],
       notifyFollowingDay: true,
-      followingDayTime: '20:00',
+      followingDayTimes: DEFAULT_FOLLOWING_DAY_TIMES,
+      notifyBeforeLesson: true,
+      beforeLessonMinutes: DEFAULT_LESSON_REMINDER_MINUTES,
       activeDays: [0, 1, 2, 3, 4, 5],
     });
   };
@@ -141,7 +173,12 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
             </div>
             <p className="mt-1 text-sm text-slate-500">
               Automatically checks aviv.shahaf.site at your chosen times ({sortedTimes.join(', ') || 'none'})
-              {config.notifyFollowingDay ? ` plus next-day alert at ${config.followingDayTime}` : ''}.
+              {config.notifyFollowingDay && reminderTimes.length > 0
+                ? `, reminds you about tomorrow at ${reminderTimes.join(', ')}`
+                : ''}
+              {config.notifyBeforeLesson
+                ? `, and ${config.beforeLessonMinutes} min before each canceled lesson`
+                : ''}.
             </p>
           </div>
 
@@ -241,7 +278,7 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span>Reset 08:00 &amp; 22:00</span>
+            <span>Reset to Defaults</span>
           </button>
         </div>
 
@@ -382,50 +419,28 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
           </div>
         )}
 
-        {/* Following-Day Changes Alert (default 20:00) */}
-        <div className="border-t border-slate-100 pt-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Clock className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
-                <span className="text-sm font-semibold text-slate-900">
-                  Following-Day Changes Alert
-                </span>
+        {/* Reminders: the day before, and before each cancelled lesson */}
+        <div className="border-t border-slate-100 pt-5 space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
+                  <span className="text-sm font-semibold text-slate-900">
+                    Next-Day Reminder
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500">
+                  At each of these times, reminds you of tomorrow&apos;s cancellations and other changes. Add up to 12 times.
+                </p>
               </div>
-              <p className="text-xs text-slate-500">
-                Checks tomorrow&apos;s schedule (including next week on weekends) and updates you if the following day has any matching changes.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <input
-                type="time"
-                value={config.followingDayTime || '20:00'}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (/^\d{2}:\d{2}$/.test(val)) {
-                    onUpdateConfig({ followingDayTime: val });
-                  }
-                }}
-                disabled={!config.notifyFollowingDay}
-                aria-label="Following-day check time"
-                className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3 font-mono text-sm font-semibold text-slate-900 disabled:opacity-50 focus:border-blue-600 focus:outline-none"
-              />
-              {config.followingDayTime !== '20:00' && (
-                <button
-                  type="button"
-                  onClick={() => onUpdateConfig({ followingDayTime: '20:00' })}
-                  className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                >
-                  20:00
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() =>
                   onUpdateConfig({ notifyFollowingDay: !config.notifyFollowingDay })
                 }
-                className={`min-h-[40px] rounded-xl px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                aria-pressed={config.notifyFollowingDay}
+                className={`min-h-[40px] rounded-xl px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   config.notifyFollowingDay
                     ? 'bg-slate-900 text-white'
                     : 'border border-slate-200 bg-white text-slate-600'
@@ -434,6 +449,116 @@ export const AutomationPanel: React.FC<AutomationPanelProps> = ({
                 {config.notifyFollowingDay ? 'On' : 'Off'}
               </button>
             </div>
+
+            {config.notifyFollowingDay && (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {reminderTimes.length === 0 && (
+                  <p className="w-full text-xs text-amber-700">
+                    No times added yet — add at least one time to get next-day reminders.
+                  </p>
+                )}
+                {reminderTimes.map((time) => (
+                  <div
+                    key={time}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 bg-white pl-3.5 pr-1.5"
+                  >
+                    <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
+                      {time}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateConfig({
+                          followingDayTimes: reminderTimes.filter((t) => t !== time),
+                        })
+                      }
+                      aria-label={`Remove next-day reminder at ${time}`}
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                <input
+                  type="time"
+                  value={newReminderTime}
+                  onChange={(e) => setNewReminderTime(e.target.value)}
+                  aria-label="New next-day reminder time"
+                  className="min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 font-mono text-sm font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddReminderTime}
+                  disabled={reminderTimes.length >= MAX_REMINDER_TIMES}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Reminder</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Bell className="h-4 w-4 text-blue-600 shrink-0" aria-hidden="true" />
+                  <span className="text-sm font-semibold text-slate-900">
+                    Before Each Canceled Lesson
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500">
+                  Reminds you this long before a canceled lesson would have started.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateConfig({ notifyBeforeLesson: !config.notifyBeforeLesson })
+                }
+                aria-pressed={config.notifyBeforeLesson}
+                className={`min-h-[40px] rounded-xl px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  config.notifyBeforeLesson
+                    ? 'bg-slate-900 text-white'
+                    : 'border border-slate-200 bg-white text-slate-600'
+                }`}
+              >
+                {config.notifyBeforeLesson ? 'On' : 'Off'}
+              </button>
+            </div>
+
+            {config.notifyBeforeLesson && (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {LESSON_REMINDER_PRESETS.map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => handleSetLessonMinutes(mins)}
+                    className={`min-h-[44px] rounded-xl border px-4 text-xs font-semibold tabular-nums transition-colors ${
+                      config.beforeLessonMinutes === mins
+                        ? 'border-blue-600 bg-blue-600 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {mins} min
+                  </button>
+                ))}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={MIN_LESSON_REMINDER_MINUTES}
+                    max={MAX_LESSON_REMINDER_MINUTES}
+                    value={lessonMinutes}
+                    onChange={(e) => setLessonMinutes(e.target.value)}
+                    onBlur={() => handleSetLessonMinutes(Number.parseInt(lessonMinutes, 10))}
+                    aria-label="Minutes before a canceled lesson"
+                    className="min-h-[44px] w-20 rounded-xl border border-slate-200 bg-white px-3 font-mono text-sm font-semibold text-slate-900 tabular-nums focus:border-blue-600 focus:outline-none"
+                  />
+                  <span className="text-xs text-slate-500">min before</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
