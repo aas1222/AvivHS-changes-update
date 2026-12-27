@@ -29,6 +29,7 @@ import {
   lessonReminderKey,
   parseTimeToMinutes,
   resolveFollowingDayTimes,
+  withoutLessonChecks,
 } from './src/utils/reminders.ts';
 
 export interface StoredPushSubscription {
@@ -292,6 +293,9 @@ export function upsertSubscriber(input: {
     const mergedFps = Array.from(
       new Set([...existing.seenFingerprints, ...input.initialFingerprints])
     ).slice(-400);
+    if (JSON.stringify(existing.config) !== JSON.stringify(input.config)) {
+      existing.triggeredSlots = withoutLessonChecks(existing.triggeredSlots);
+    }
     // Update in place: a running tick may be holding this object, and would
     // otherwise record the reminders it sent on a stale copy.
     Object.assign(existing, {

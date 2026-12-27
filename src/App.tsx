@@ -43,6 +43,7 @@ import {
   lessonCheckKey,
   lessonReminderKey,
   sortCancellationsFirst,
+  withoutLessonChecks,
 } from './utils/reminders';
 import {
   getExistingPushSubscription,
@@ -482,10 +483,10 @@ export default function App() {
           }
 
           const reminded = new Set(tomorrowChanges.map(buildChangeFingerprint));
-          if (tomorrowChanges.length > 0) {
-            const message = buildTomorrowMessage(tomorrowChanges, tomorrowInfo.dateStamp);
-            notifyDevice(message.title, message.body, message.tag);
-          }
+          const reminders =
+            tomorrowChanges.length > 0
+              ? [buildTomorrowMessage(tomorrowChanges, tomorrowInfo.dateStamp)]
+              : [];
 
           if (emitNewAlerts && cfg.enabled) {
             const today = getTargetDateInfo(now, 0);
@@ -497,8 +498,7 @@ export default function App() {
               triggeredSlotsRef.current
             );
             for (const slot of dueLessons) {
-              const message = buildLessonReminderMessage(slot, today.dateStamp);
-              notifyDevice(message.title, message.body, message.tag);
+              reminders.push(buildLessonReminderMessage(slot, today.dateStamp));
               triggeredSlotsRef.current.add(
                 lessonReminderKey(today.dateStamp, slot.startTime)
               );
@@ -520,6 +520,8 @@ export default function App() {
                 : `${first.detail} and ${unannounced.length - 1} more change(s)`;
             notifyDevice(summaryTitle, summaryBody);
           }
+          // Last, because the toast shows only the latest message
+          reminders.forEach((m) => notifyDevice(m.title, m.body, m.tag));
         }
       } catch (err) {
         setErrorMessage(
@@ -672,6 +674,27 @@ export default function App() {
     config.intervalMinutes,
     config.catchUpOnResume,
     evaluateScheduleAndTrigger,
+  ]);
+
+  // Check today's lessons again once the user has finished changing what to watch
+  const settingsChanged = useRef(false);
+  useEffect(() => {
+    if (!settingsChanged.current) {
+      settingsChanged.current = true;
+      return;
+    }
+    const timer = setTimeout(() => {
+      triggeredSlotsRef.current = new Set(withoutLessonChecks(triggeredSlotsRef.current));
+      saveTriggeredSlots(Array.from(triggeredSlotsRef.current));
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [
+    config.selectedClassIds,
+    config.selectedTrackKeys,
+    config.watchAllInSelectedClasses,
+    config.activeDays,
+    config.notifyBeforeLesson,
+    config.beforeLessonMinutes,
   ]);
 
   // Auto-sync missed scheduled slots on app resume / reconnection on iOS & Android
