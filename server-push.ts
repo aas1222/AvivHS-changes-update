@@ -18,6 +18,18 @@ import {
   getTargetDateInfo,
   isChangeOnDate,
 } from './src/utils/matcher.ts';
+import {
+  buildLessonReminderMessage,
+  buildTomorrowMessage,
+  clampLessonReminderMinutes,
+  getDueLessonReminders,
+  getLessonStartMinutes,
+  isInReminderWindow,
+  lessonCheckKey,
+  lessonReminderKey,
+  parseTimeToMinutes,
+  resolveFollowingDayTimes,
+} from './src/utils/reminders.ts';
 
 export interface StoredPushSubscription {
   endpoint: string;
@@ -96,12 +108,29 @@ function loadOrInitStore(): PushStoreData {
   store = {
     vapidPublicKey,
     vapidPrivateKey,
-    subscribers: Array.isArray(diskData.subscribers) ? diskData.subscribers : [],
+    // Fill in reminder settings missing from subscriptions saved by older versions
+    subscribers: (Array.isArray(diskData.subscribers) ? diskData.subscribers : []).map(
+      (sub) => ({ ...sub, config: { ...sub.config, ...parseReminderSettings(sub.config) } })
+    ),
   };
 
   persistStore();
   ensureVapidConfigured();
   return store;
+}
+
+function parseReminderSettings(
+  cfg: Partial<AutomationConfig> | undefined
+): Pick<
+  AutomationConfig,
+  'notifyFollowingDay' | 'followingDayTimes' | 'notifyBeforeLesson' | 'beforeLessonMinutes'
+> {
+  return {
+    notifyFollowingDay: cfg?.notifyFollowingDay !== false,
+    followingDayTimes: resolveFollowingDayTimes(cfg),
+    notifyBeforeLesson: cfg?.notifyBeforeLesson !== false,
+    beforeLessonMinutes: clampLessonReminderMinutes(cfg?.beforeLessonMinutes),
+  };
 }
 
 function persistStore(): void {
@@ -207,18 +236,11 @@ export function validateSubscriptionPayload(body: unknown): {
       ? Math.max(1, Math.min(240, Math.round(cfg.intervalMinutes)))
       : 15;
 
-  const notifyFollowingDay = cfg?.notifyFollowingDay !== false;
-  const followingDayTime =
-    typeof cfg?.followingDayTime === 'string' && /^\d{2}:\d{2}$/.test(cfg.followingDayTime)
-      ? cfg.followingDayTime
-      : '20:00';
-
   const cleanConfig: AutomationConfig = {
     enabled: Boolean(cfg?.enabled),
     scheduleMode,
     scheduledTimes,
-    notifyFollowingDay,
-    followingDayTime,
+    ...parseReminderSettings(cfg),
     activeDays,
     catchUpOnResume: cfg?.catchUpOnResume !== false,
     intervalMinutes,
@@ -270,17 +292,17 @@ export function upsertSubscriber(input: {
     const mergedFps = Array.from(
       new Set([...existing.seenFingerprints, ...input.initialFingerprints])
     ).slice(-400);
-    const updated: StoredPushSubscription = {
-      ...existing,
+    // Update in place: a running tick may be holding this object, and would
+    // otherwise record the reminders it sent on a stale copy.
+    Object.assign(existing, {
       keys: input.keys,
       config: input.config,
       timeZone: input.timeZone,
       seenFingerprints: mergedFps,
       updatedAt: now,
-    };
-    s.subscribers[idx] = updated;
+    });
     persistStore();
-    return updated;
+    return existing;
   }
 
   const created: StoredPushSubscription = {
@@ -344,222 +366,248 @@ export async function sendPushNotification(
   }
 }
 
-function getLocalClockInZone(now: Date, timeZone: string): {
-  hhmm: string;
-  dayOfWeek: number;
-  dateKey: string;
-} {
-  const parts = new Intl.DateTimeFormat('en-US', {
+/** Minutes since midnight in the subscriber's time zone. */
+function getMinutesInZone(now: Date, timeZone: string): number {
+  const time = new Intl.DateTimeFormat('en-GB', {
     timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
-    hour12: false,
-  }).formatToParts(now);
-
-  const map = new Map(parts.map((p) => [p.type, p.value]));
-  const weekdayMap: Record<string, number> = {
-    Sun: 0,
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-  };
-  const hour = (map.get('hour') ?? '00').replace('24', '00');
-  const minute = map.get('minute') ?? '00';
-  const y = map.get('year') ?? '2026';
-  const m = map.get('month') ?? '01';
-  const d = map.get('day') ?? '01';
-  const wd = weekdayMap[map.get('weekday') ?? 'Sun'] ?? 0;
-
-  return {
-    hhmm: `${hour}:${minute}`,
-    dayOfWeek: wd,
-    dateKey: `${y}-${m}-${d}@${hour}:${minute}`,
-  };
+    hourCycle: 'h23',
+  }).format(now);
+  return parseTimeToMinutes(time) ?? 0;
 }
 
+// Slots stay due for a few minutes so a delayed tick or a failed Shahaf request is retried
+const SLOT_GRACE_MINUTES = 10;
+
+function findDueSlotKeys(
+  times: string[],
+  nowMinutes: number,
+  sentSlots: string[],
+  keyFor: (hhmm: string) => string
+): string[] {
+  return times
+    .filter((hhmm) => {
+      const late = nowMinutes - (parseTimeToMinutes(hhmm) ?? Infinity);
+      return late >= 0 && late < SLOT_GRACE_MINUTES;
+    })
+    .map(keyFor)
+    .filter((key) => !sentSlots.includes(key));
+}
+
+// Lesson start times per class selection, learned from the last fetched timetable
+const lessonStartsByClasses = new Map<string, number[]>();
+
+const classesKey = (classIds: string[]) => [...classIds].sort().join(',');
+
+type FetchSchedule = (classIds: string[], weekOffset?: number) => Promise<ScheduleResponse>;
+
+let tickRunning = false;
+
 export async function runServerPushTick(
-  fetchScheduleForClasses: (classIds: string[], weekOffset?: number) => Promise<ScheduleResponse>
+  fetchScheduleForClasses: FetchSchedule,
+  now = new Date()
 ): Promise<void> {
-  const s = loadOrInitStore();
-  if (s.subscribers.length === 0) return;
-
-  const now = new Date();
-  const nowMs = now.getTime();
-  const dueTasks: Array<{
-    sub: StoredPushSubscription;
-    runRegularCheck: boolean;
-    runFollowingDayCheck: boolean;
-    tomorrowInfo: ReturnType<typeof getTargetDateInfo>;
-  }> = [];
-
-  for (const sub of s.subscribers) {
-    if (!sub.config.enabled || sub.config.selectedClassIds.length === 0) {
-      continue;
-    }
-
-    let runRegularCheck = false;
-    let runFollowingDayCheck = false;
-    const { hhmm, dayOfWeek, dateKey } = getLocalClockInZone(now, sub.timeZone);
-    const tomorrowInfo = getTargetDateInfo(now, 1, sub.timeZone);
-
-    if (
-      (sub.config.scheduleMode === 'scheduled' ||
-        sub.config.scheduleMode === 'both') &&
-      sub.config.activeDays.includes(dayOfWeek) &&
-      sub.config.scheduledTimes.includes(hhmm) &&
-      !sub.triggeredSlots.includes(dateKey)
-    ) {
-      sub.triggeredSlots = [...sub.triggeredSlots.slice(-60), dateKey];
-      runRegularCheck = true;
-    }
-
-    if (
-      sub.config.scheduleMode === 'interval' ||
-      sub.config.scheduleMode === 'both'
-    ) {
-      const intervalMs = Math.max(1, sub.config.intervalMinutes) * 60 * 1000;
-      if (nowMs - sub.lastCheckedAt >= intervalMs) {
-        runRegularCheck = true;
-      }
-    }
-
-    const followingDayTime = sub.config.followingDayTime || '20:00';
-    const tomorrowSlotKey = `tomorrow::${dateKey}`;
-    if (
-      sub.config.notifyFollowingDay !== false &&
-      sub.config.activeDays.includes(tomorrowInfo.dayOfWeek) &&
-      followingDayTime === hhmm &&
-      !sub.triggeredSlots.includes(tomorrowSlotKey)
-    ) {
-      sub.triggeredSlots = [...sub.triggeredSlots.slice(-60), tomorrowSlotKey];
-      runFollowingDayCheck = true;
-    }
-
-    if (runRegularCheck || runFollowingDayCheck) {
-      dueTasks.push({ sub, runRegularCheck, runFollowingDayCheck, tomorrowInfo });
-    }
+  // A slow Shahaf response must not let two ticks send the same reminder
+  if (tickRunning) return;
+  tickRunning = true;
+  try {
+    await runTick(fetchScheduleForClasses, now);
+  } finally {
+    tickRunning = false;
   }
+}
 
-  if (dueTasks.length === 0) return;
-
-  const scheduleCache = new Map<string, ScheduleResponse>();
+async function runTick(fetchScheduleForClasses: FetchSchedule, now: Date): Promise<void> {
+  const s = loadOrInitStore();
+  const nowMs = now.getTime();
+  const scheduleCache = new Map<string, Promise<ScheduleResponse>>();
   let storeChanged = false;
 
-  const getCachedWeek = async (
+  const getCachedWeek = (
     classIds: string[],
     weekOffset: number
   ): Promise<ScheduleResponse> => {
-    const cacheKey = `${[...classIds].sort().join(',')}::w${weekOffset}`;
-    const existing = scheduleCache.get(cacheKey);
-    if (existing) return existing;
-    const fetched = await fetchScheduleForClasses(classIds, weekOffset);
-    scheduleCache.set(cacheKey, fetched);
-    return fetched;
+    const cacheKey = `${classesKey(classIds)}::w${weekOffset}`;
+    let pending = scheduleCache.get(cacheKey);
+    if (!pending) {
+      pending = fetchScheduleForClasses(classIds, weekOffset);
+      scheduleCache.set(cacheKey, pending);
+    }
+    return pending;
   };
 
-  for (const task of dueTasks) {
-    const { sub, runRegularCheck, runFollowingDayCheck, tomorrowInfo } = task;
-    try {
-      const week0 = await getCachedWeek(sub.config.selectedClassIds, 0);
-      const schedules: ScheduleResponse[] = [week0];
+  for (const sub of [...s.subscribers]) {
+    const { config } = sub;
+    if (!config.enabled || config.selectedClassIds.length === 0) continue;
 
-      // If tomorrow falls outside week 0 (e.g., Saturday evening checking Sunday), also fetch week 1
-      if (!doesScheduleContainDate(week0, tomorrowInfo.day, tomorrowInfo.month)) {
-        try {
-          const week1 = await getCachedWeek(sub.config.selectedClassIds, 1);
-          schedules.push(week1);
-        } catch {
-          // Proceed with week0 if week1 fails
-        }
-      }
+    const nowMinutes = getMinutesInZone(now, sub.timeZone);
+    const todayInfo = getTargetDateInfo(now, 0, sub.timeZone);
+    const tomorrowInfo = getTargetDateInfo(now, 1, sub.timeZone);
 
-      const combinedTracksMap = new Map(
-        schedules.flatMap((sc) => sc.uniqueLessons.map((t) => [t.key, t] as const))
-      );
-      const combinedTracks = Array.from(combinedTracksMap.values());
+    const regularSlots =
+      config.scheduleMode !== 'interval' && config.activeDays.includes(todayInfo.dayOfWeek)
+        ? findDueSlotKeys(
+            config.scheduledTimes,
+            nowMinutes,
+            sub.triggeredSlots,
+            (hhmm) => `${todayInfo.dateStamp}@${hhmm}`
+          )
+        : [];
+    const intervalDue =
+      config.scheduleMode !== 'scheduled' &&
+      nowMs - sub.lastCheckedAt >= Math.max(1, config.intervalMinutes) * 60 * 1000;
+    const runRegularCheck = regularSlots.length > 0 || intervalDue;
 
-      const combinedChangesMap = new Map<string, StructuredChangeItem>();
-      for (const sc of schedules) {
-        for (const ch of sc.allChanges) {
-          const fp = buildChangeFingerprint(ch);
-          if (!combinedChangesMap.has(fp)) {
-            combinedChangesMap.set(fp, ch);
-          }
-        }
-      }
-      const allChanges = Array.from(combinedChangesMap.values());
-
-      sub.lastCheckedAt = nowMs;
-      storeChanged = true;
-
-      const matchingChanges: StructuredChangeItem[] = allChanges.filter((ch) =>
-        doesChangeAffectUser(ch, combinedTracks, sub.config)
-      );
-
-      const seenSet = new Set(sub.seenFingerprints);
-      const isBaseline = seenSet.size === 0;
-      const newChanges: StructuredChangeItem[] = [];
-
-      for (const ch of matchingChanges) {
-        const fp = buildChangeFingerprint(ch);
-        if (!seenSet.has(fp)) {
-          seenSet.add(fp);
-          if (!isBaseline) {
-            newChanges.push(ch);
-          }
-        }
-      }
-
-      sub.seenFingerprints = Array.from(seenSet).slice(-400);
-
-      const tomorrowChanges = runFollowingDayCheck
-        ? matchingChanges.filter((ch) =>
-            isChangeOnDate(ch, tomorrowInfo.day, tomorrowInfo.month)
+    const tomorrowSlots =
+      config.notifyFollowingDay && config.activeDays.includes(tomorrowInfo.dayOfWeek)
+        ? findDueSlotKeys(
+            config.followingDayTimes,
+            nowMinutes,
+            sub.triggeredSlots,
+            (hhmm) => `tomorrow::${todayInfo.dateStamp}@${hhmm}`
           )
         : [];
 
-      if (runFollowingDayCheck && tomorrowChanges.length > 0) {
-        const first = tomorrowChanges[0];
-        const meta = formatChangeKindLabel(first.kind);
-        const title =
-          tomorrowChanges.length === 1
-            ? `Tomorrow · ${meta.label} (${first.className})`
-            : `Tomorrow: ${tomorrowChanges.length} Changes (${first.className})`;
-        const body =
-          tomorrowChanges.length === 1
-            ? `${first.text} (${first.date} · ${first.hour})`
-            : `${first.text} and ${tomorrowChanges.length - 1} more for tomorrow`;
+    // Re-read the timetable once per lesson hour, when its reminder time arrives,
+    // so reminders are based on up-to-date cancellations.
+    const watchLessons =
+      config.notifyBeforeLesson && config.activeDays.includes(todayInfo.dayOfWeek);
+    const openLessonChecks = (starts: number[]): string[] =>
+      starts
+        .filter((start) => isInReminderWindow(start, nowMinutes, config.beforeLessonMinutes))
+        .map((start) => lessonCheckKey(todayInfo.dateStamp, start))
+        .filter((key) => !sub.triggeredSlots.includes(key));
+    const knownStarts = lessonStartsByClasses.get(classesKey(config.selectedClassIds));
+    const lessonCheckDue =
+      watchLessons && (!knownStarts || openLessonChecks(knownStarts).length > 0);
 
-        await sendPushNotification(
-          { endpoint: sub.endpoint, keys: sub.keys },
-          { title, body, url: '/' }
-        );
-      } else if (runRegularCheck && newChanges.length > 0) {
-        const first = newChanges[0];
-        const meta = formatChangeKindLabel(first.kind);
-        const title =
-          newChanges.length === 1
-            ? `${meta.label} · ${first.className}`
-            : `${newChanges.length} Schedule Updates (${first.className})`;
-        const body =
-          newChanges.length === 1
-            ? `${first.text} (${first.date} · ${first.hour})`
-            : `${first.text} and ${newChanges.length - 1} more change(s)`;
+    if (!runRegularCheck && tomorrowSlots.length === 0 && !lessonCheckDue) continue;
 
-        await sendPushNotification(
-          { endpoint: sub.endpoint, keys: sub.keys },
-          { title, body, url: '/' }
-        );
+    try {
+      const week0 = await getCachedWeek(config.selectedClassIds, 0);
+      const lessonStarts = getLessonStartMinutes(week0);
+      lessonStartsByClasses.set(classesKey(config.selectedClassIds), lessonStarts);
+      const schedules: ScheduleResponse[] = [week0];
+
+      // If tomorrow falls outside week 0 (e.g., Saturday evening checking Sunday), also fetch week 1
+      if (
+        (runRegularCheck || tomorrowSlots.length > 0) &&
+        !doesScheduleContainDate(week0, tomorrowInfo.day, tomorrowInfo.month)
+      ) {
+        try {
+          schedules.push(await getCachedWeek(config.selectedClassIds, 1));
+        } catch (err) {
+          // The next-day reminder needs week 1, so retry it on the next tick
+          if (tomorrowSlots.length > 0) throw err;
+        }
       }
-    } catch {
-      // Skip failing fetch on this tick; retry on next tick
+
+      const combinedTracks = Array.from(
+        new Map(
+          schedules.flatMap((sc) => sc.uniqueLessons.map((t) => [t.key, t] as const))
+        ).values()
+      );
+      const allChanges = Array.from(
+        new Map(
+          schedules.flatMap((sc) =>
+            sc.allChanges.map((ch) => [buildChangeFingerprint(ch), ch] as const)
+          )
+        ).values()
+      );
+      const matchingChanges = allChanges.filter((ch) =>
+        doesChangeAffectUser(ch, combinedTracks, config)
+      );
+
+      storeChanged = true;
+      const markSent = (keys: string[]) => {
+        sub.triggeredSlots = [...sub.triggeredSlots, ...keys].slice(-200);
+      };
+      const deliver = async (message: { title: string; body: string; tag?: string }) => {
+        const result = await sendPushNotification(
+          { endpoint: sub.endpoint, keys: sub.keys },
+          { ...message, url: '/' }
+        );
+        if (!result.ok) console.warn(`Push delivery failed: ${result.error}`);
+        return result.ok || Boolean(result.gone);
+      };
+      // Changes the user was just reminded about need no separate "new change" alert
+      const reminded = new Set<string>();
+
+      if (watchLessons) {
+        const dueLessons = getDueLessonReminders(
+          week0,
+          config,
+          todayInfo,
+          nowMinutes,
+          new Set(sub.triggeredSlots)
+        );
+        let allDelivered = true;
+        for (const slot of dueLessons) {
+          if (await deliver(buildLessonReminderMessage(slot, todayInfo.dateStamp))) {
+            markSent([lessonReminderKey(todayInfo.dateStamp, slot.startTime)]);
+            slot.changes.forEach((ch) => reminded.add(buildChangeFingerprint(ch)));
+          } else {
+            allDelivered = false;
+          }
+        }
+        if (allDelivered) markSent(openLessonChecks(lessonStarts));
+      }
+
+      if (tomorrowSlots.length > 0) {
+        const tomorrowChanges = matchingChanges.filter((ch) =>
+          isChangeOnDate(ch, tomorrowInfo.day, tomorrowInfo.month)
+        );
+        if (
+          tomorrowChanges.length === 0 ||
+          (await deliver(buildTomorrowMessage(tomorrowChanges, tomorrowInfo.dateStamp)))
+        ) {
+          markSent(tomorrowSlots);
+          tomorrowChanges.forEach((ch) => reminded.add(buildChangeFingerprint(ch)));
+        }
+      }
+
+      // Only regular checks announce new changes, so only they may mark the rest as seen.
+      // Otherwise a reminder check would silently swallow changes for later days.
+      const seenSet = new Set(sub.seenFingerprints);
+      const isBaseline = seenSet.size === 0;
+      reminded.forEach((fp) => seenSet.add(fp));
+
+      if (runRegularCheck) {
+        const newChanges = matchingChanges.filter(
+          (ch) => !seenSet.has(buildChangeFingerprint(ch))
+        );
+        let announced = true;
+        if (!isBaseline && newChanges.length > 0) {
+          const first = newChanges[0];
+          const meta = formatChangeKindLabel(first.kind);
+          announced = await deliver(
+            newChanges.length === 1
+              ? {
+                  title: `${meta.label} · ${first.className}`,
+                  body: `${first.text} (${first.date} · ${first.hour})`,
+                }
+              : {
+                  title: `${newChanges.length} Schedule Updates (${first.className})`,
+                  body: `${first.text} and ${newChanges.length - 1} more change(s)`,
+                }
+          );
+        }
+        if (announced) {
+          newChanges.forEach((ch) => seenSet.add(buildChangeFingerprint(ch)));
+          sub.lastCheckedAt = nowMs;
+          markSent(regularSlots);
+        }
+      }
+
+      // Keep a non-empty marker only once a baseline exists
+      if (!isBaseline || runRegularCheck) {
+        sub.seenFingerprints = Array.from(seenSet).slice(-400);
+      }
+    } catch (err) {
+      // Nothing was marked as sent, so whatever is still due is retried on the next tick
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`Reminder check failed, will retry: ${message}`);
     }
   }
 

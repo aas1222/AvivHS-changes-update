@@ -30,10 +30,20 @@ import {
   playAlertChime,
 } from './utils/matcher';
 import {
-  findDueFollowingDaySlot,
+  findDueFollowingDaySlots,
   findDueScheduledSlot,
   getNextScheduledRun,
 } from './utils/scheduler';
+import {
+  buildLessonReminderMessage,
+  buildTomorrowMessage,
+  getDueLessonReminders,
+  getLessonStartMinutes,
+  isInReminderWindow,
+  lessonCheckKey,
+  lessonReminderKey,
+  sortCancellationsFirst,
+} from './utils/reminders';
 import {
   getExistingPushSubscription,
   sendServerTestPush,
@@ -107,6 +117,12 @@ export default function App() {
   );
   const configRef = useRef(config);
   configRef.current = config;
+  const pushSubscribedRef = useRef(pushSubscribed);
+  pushSubscribedRef.current = pushSubscribed;
+
+  const lessonStartsRef = useRef<number[]>(
+    schedule ? getLessonStartMinutes(schedule) : []
+  );
 
   // Register PWA Service Worker for full offline iOS/Android + Push support
   useEffect(() => {
@@ -147,7 +163,7 @@ export default function App() {
   }, []);
 
   const notifyDevice = useCallback(
-    (title: string, body: string) => {
+    (title: string, body: string, reminderTag?: string) => {
       setLiveToast({ title, body });
       setTimeout(() => {
         setLiveToast((current) =>
@@ -160,6 +176,8 @@ export default function App() {
       }
       if (
         configRef.current.notifyBrowser &&
+        // The server already pushes reminders to subscribed devices
+        !(reminderTag && pushSubscribedRef.current) &&
         typeof window !== 'undefined' &&
         'Notification' in window &&
         Notification.permission === 'granted'
@@ -168,7 +186,7 @@ export default function App() {
           new Notification(title, {
             body,
             icon: '/pwa-192x192.png',
-            tag: `avivbell-${Date.now()}`,
+            tag: reminderTag ?? `avivbell-${Date.now()}`,
           });
         } catch {
           // Fallback to service worker notification if available on Android/iOS PWA
@@ -178,6 +196,7 @@ export default function App() {
                 reg.showNotification(title, {
                   body,
                   icon: '/pwa-192x192.png',
+                  tag: reminderTag,
                 })
               )
               .catch(() => {});
@@ -316,9 +335,9 @@ export default function App() {
       targetWeek = weekOffset,
       emitNewAlerts = true,
       isFollowingDayTrigger = false
-    ) => {
+    ): Promise<boolean> => {
       const cfg = configRef.current;
-      if (cfg.selectedClassIds.length === 0) return;
+      if (cfg.selectedClassIds.length === 0) return true;
 
       setLoadingSchedule(true);
       setErrorMessage(null);
@@ -337,6 +356,7 @@ export default function App() {
         // Cache week 0 on device for offline access
         if (targetWeek === 0) {
           saveCachedSchedule(data);
+          lessonStartsRef.current = getLessonStartMinutes(data);
         }
 
         const now = new Date();
@@ -430,9 +450,8 @@ export default function App() {
               return updated;
             });
           } else if (tomorrowChanges.length > 0) {
-            // Surface a fresh following-day reminder alert at followingDayTime
-            const first = tomorrowChanges[0];
-            const meta = formatChangeKindLabel(first.kind);
+            // Surface a fresh following-day reminder alert at each followingDayTimes slot
+            const first = sortCancellationsFirst(tomorrowChanges)[0];
             const matchedTracks = getMatchingTracksForChange(
               first,
               combinedTracks,
@@ -445,10 +464,7 @@ export default function App() {
               classId: first.classId,
               className: first.className,
               kind: first.kind,
-              title:
-                tomorrowChanges.length === 1
-                  ? `Tomorrow · ${meta.label} (${first.className})`
-                  : `Tomorrow: ${tomorrowChanges.length} Changes (${first.className})`,
+              title: buildTomorrowMessage(tomorrowChanges, tomorrowInfo.dateStamp).title,
               detail:
                 tomorrowChanges.length === 1
                   ? first.text
@@ -465,28 +481,43 @@ export default function App() {
             });
           }
 
+          const reminded = new Set(tomorrowChanges.map(buildChangeFingerprint));
           if (tomorrowChanges.length > 0) {
-            const first = tomorrowChanges[0];
-            const meta = formatChangeKindLabel(first.kind);
+            const message = buildTomorrowMessage(tomorrowChanges, tomorrowInfo.dateStamp);
+            notifyDevice(message.title, message.body, message.tag);
+          }
+
+          if (emitNewAlerts && cfg.enabled) {
+            const today = getTargetDateInfo(now, 0);
+            const dueLessons = getDueLessonReminders(
+              data,
+              cfg,
+              today,
+              now.getHours() * 60 + now.getMinutes(),
+              triggeredSlotsRef.current
+            );
+            for (const slot of dueLessons) {
+              const message = buildLessonReminderMessage(slot, today.dateStamp);
+              notifyDevice(message.title, message.body, message.tag);
+              triggeredSlotsRef.current.add(
+                lessonReminderKey(today.dateStamp, slot.startTime)
+              );
+              slot.changes.forEach((ch) => reminded.add(buildChangeFingerprint(ch)));
+            }
+            saveTriggeredSlots(Array.from(triggeredSlotsRef.current));
+          }
+
+          const unannounced = newlyDetected.filter((a) => !reminded.has(a.fingerprint));
+          if (unannounced.length > 0) {
+            const first = unannounced[0];
             const summaryTitle =
-              tomorrowChanges.length === 1
-                ? `Tomorrow · ${meta.label} (${first.className})`
-                : `Tomorrow: ${tomorrowChanges.length} Changes (${first.className})`;
-            const summaryBody =
-              tomorrowChanges.length === 1
-                ? `${first.text} (${first.date} · ${first.hour})`
-                : `${first.text} and ${tomorrowChanges.length - 1} more for tomorrow`;
-            notifyDevice(summaryTitle, summaryBody);
-          } else if (newlyDetected.length > 0) {
-            const first = newlyDetected[0];
-            const summaryTitle =
-              newlyDetected.length === 1
+              unannounced.length === 1
                 ? `${first.title}`
-                : `${newlyDetected.length} Schedule Updates Detected`;
+                : `${unannounced.length} Schedule Updates Detected`;
             const summaryBody =
-              newlyDetected.length === 1
+              unannounced.length === 1
                 ? `${first.detail} (${first.dateOrDay} · ${first.hourLabel})`
-                : `${first.detail} and ${newlyDetected.length - 1} more change(s)`;
+                : `${first.detail} and ${unannounced.length - 1} more change(s)`;
             notifyDevice(summaryTitle, summaryBody);
           }
         }
@@ -496,9 +527,11 @@ export default function App() {
             ? err.message
             : 'Offline or unable to reach aviv.shahaf.site'
         );
+        return false;
       } finally {
         setLoadingSchedule(false);
       }
+      return true;
     },
     [weekOffset, notifyDevice]
   );
@@ -514,7 +547,8 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Evaluate scheduled daily slots (08:00, 22:00, custom) + following-day slot (default 20:00) + interval timer
+  // Evaluate scheduled daily slots (08:00, 22:00, custom) + following-day slots (default 20:00)
+  // + reminders before cancelled lessons + interval timer
   const evaluateScheduleAndTrigger = useCallback(
     (allowCatchUp: boolean) => {
       const cfg = configRef.current;
@@ -548,20 +582,43 @@ export default function App() {
         }
       }
 
-      const dueTomorrowSlot = findDueFollowingDaySlot(
+      const dueTomorrowSlots = findDueFollowingDaySlots(
         now,
         cfg,
         triggeredSlotsRef.current,
         allowCatchUp
       );
-      if (dueTomorrowSlot) {
-        triggeredSlotsRef.current.add(dueTomorrowSlot);
+      if (dueTomorrowSlots.length > 0) {
+        dueTomorrowSlots.forEach((key) => triggeredSlotsRef.current.add(key));
         saveTriggeredSlots(Array.from(triggeredSlotsRef.current));
         shouldRunFollowingDay = true;
       }
 
-      if (shouldRunRegular || shouldRunFollowingDay) {
-        runScheduleCheck(0, true, shouldRunFollowingDay);
+      // Refresh the timetable once per lesson hour when its reminder time arrives
+      const today = getTargetDateInfo(now, 0);
+      const nowMinutes = now.getHours() * 60 + now.getMinutes();
+      const lessonChecks =
+        cfg.notifyBeforeLesson && cfg.activeDays.includes(today.dayOfWeek)
+          ? lessonStartsRef.current
+              .filter((start) =>
+                isInReminderWindow(start, nowMinutes, cfg.beforeLessonMinutes)
+              )
+              .map((start) => lessonCheckKey(today.dateStamp, start))
+              .filter((key) => !triggeredSlotsRef.current.has(key))
+          : [];
+      if (lessonChecks.length > 0) {
+        lessonChecks.forEach((key) => triggeredSlotsRef.current.add(key));
+        saveTriggeredSlots(Array.from(triggeredSlotsRef.current));
+      }
+
+      if (shouldRunRegular || shouldRunFollowingDay || lessonChecks.length > 0) {
+        void runScheduleCheck(0, true, shouldRunFollowingDay).then((ok) => {
+          if (ok || lessonChecks.length === 0) return;
+          // Shahaf was unreachable: allow another attempt in a minute
+          setTimeout(() => {
+            lessonChecks.forEach((key) => triggeredSlotsRef.current.delete(key));
+          }, 60_000);
+        });
       }
     },
     [runScheduleCheck]
@@ -608,7 +665,9 @@ export default function App() {
     config.scheduleMode,
     config.scheduledTimes,
     config.notifyFollowingDay,
-    config.followingDayTime,
+    config.followingDayTimes,
+    config.notifyBeforeLesson,
+    config.beforeLessonMinutes,
     config.activeDays,
     config.intervalMinutes,
     config.catchUpOnResume,
